@@ -630,6 +630,7 @@ public sealed class TeamStore(Database db)
             "UPDATE session_log SET member_id = NULL, member_name = '' WHERE member_id = @userId",
             "DELETE FROM user_sessions WHERE user_id = @userId",
             "DELETE FROM oauth_links WHERE user_id = @userId",
+            "DELETE FROM git_credit WHERE user_id = @userId",
             "DELETE FROM email_tokens WHERE user_id = @userId",
             "DELETE FROM users WHERE user_id = @userId",
         })

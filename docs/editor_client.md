@@ -174,6 +174,9 @@ small state object: selection, cursor, view and drags in progress
   selections ([text_editing.md](text_editing.md)).
 - Bring everyone here (People tab): everyone follows your view until they
   click or press a key.
+- GitHub snapshots (account card): the project committed and pushed to a
+  repository, now or every 30 minutes or 2 hours, with `.gitignore` deciding
+  what goes in ([github_snapshots.md](github_snapshots.md)).
 - Options (⋮ in the panel): Show my cursor to others (on by default), which
   of the others' marks to show (cursors, scene tabs, Scene tree, FileSystem,
   script list, code carets, smooth motion), and which notifications pop up
@@ -211,4 +214,4 @@ takes the session offline with a message instead of retrying.
 - [operation_system.md](operation_system.md), [network_protocol.md](network_protocol.md),
   [social.md](social.md), [text_editing.md](text_editing.md),
   [projects.md](projects.md), [presence.md](presence.md),
-  [reliability.md](reliability.md)
+  [reliability.md](reliability.md), [github_snapshots.md](github_snapshots.md)

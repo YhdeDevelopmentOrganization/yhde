@@ -127,6 +127,7 @@ func enter() -> void:
 	top_bar.status_pressed.connect(func() -> void: dock.make_visible())
 	first_run = FirstRun.new()
 	panel.add_first_run(first_run)
+	panel.snapshot.host = self
 
 	if not ClassDB.class_exists("YhdeSession"):
 		push_warning("YHDE: addons/yhde/bin/libyhde.%s.editor.%s is missing." % [OS.get_name().to_lower(), Engine.get_architecture_name()])
@@ -176,6 +177,7 @@ func enter() -> void:
 	account.setup(http_base(server_url()))
 	account.changed.connect(_refresh_account)
 	account.changed.connect(func() -> void: first_run.account_changed())
+	account.changed.connect(func() -> void: panel.snapshot.account_changed())
 	account.waiting.connect(func(code: String, _url: String) -> void:
 		panel.set_problem("")
 		panel.set_waiting(code))

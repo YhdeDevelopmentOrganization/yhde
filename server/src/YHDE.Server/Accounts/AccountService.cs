@@ -134,11 +134,13 @@ public sealed class AccountService(AccountStore store, IEmailSender email, ILogg
         if (linkTo is { } me)
         {
             if (existing is { } other && other != me) throw new Refused($"That {Title(p.Provider)} account is already used by another YHDE account.");
-            if (existing is null) await store.LinkProviderAsync(me, p.Provider, p.Id, p.VerifiedEmail ?? "", ct);
+            if (existing is null) await store.LinkProviderAsync(me, p.Provider, p.Id, p.VerifiedEmail ?? "", ct, p.Login);
             return await store.ByIdAsync(me, ct) ?? throw new Refused("Your account no longer exists.");
         }
         if (existing is { } id)
         {
+            // A GitHub username can change; the latest one links commits.
+            if (p.Login.Length > 0) await store.SetProviderLoginAsync(p.Provider, p.Id, p.Login, ct);
             var linked = await store.ByIdAsync(id, ct);
             if (linked is null || linked.Disabled) throw new Refused("This account can't sign in.", 403);
             return linked;
@@ -150,14 +152,14 @@ public sealed class AccountService(AccountStore store, IEmailSender email, ILogg
         {
             if (!found.User.EmailVerified)
                 throw new Refused($"There is already a YHDE account for {p.VerifiedEmail}. Sign in with its password first, then connect {Title(p.Provider)} under Account.");
-            await store.LinkProviderAsync(found.User.Id, p.Provider, p.Id, p.VerifiedEmail, ct);
+            await store.LinkProviderAsync(found.User.Id, p.Provider, p.Id, p.VerifiedEmail, ct, p.Login);
             return found.User;
         }
         var name = new[] { CleanName(p.Name), CleanName(p.VerifiedEmail.Split('@')[0]) }
             .FirstOrDefault(n => NameRules.Problem(n, NameRules.Kind.Person) is null) ?? "New member";
         var user = await store.CreateAsync(p.VerifiedEmail, name, passwordHash: null, verified: true, ct)
             ?? throw new Refused("Could not make the account. Try again.");
-        await store.LinkProviderAsync(user.Id, p.Provider, p.Id, p.VerifiedEmail, ct);
+        await store.LinkProviderAsync(user.Id, p.Provider, p.Id, p.VerifiedEmail, ct, p.Login);
         return user;
     }
 

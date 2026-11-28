@@ -368,6 +368,7 @@ public sealed class ProjectStore(Database db) : IProjectStore
         var links = await Run("DELETE FROM download_links WHERE project_id = @projectId");
         await Run("DELETE FROM project_access WHERE project_id = @projectId");
         await Run("DELETE FROM project_members WHERE project_id = @projectId");
+        await Run("DELETE FROM git_credit WHERE project_id = @projectId");
         await Run("DELETE FROM team_invites WHERE project_id = @projectId");
         await Run("DELETE FROM project_images WHERE project_id = @projectId");
         await Run("DELETE FROM scenes WHERE project_id = @projectId");

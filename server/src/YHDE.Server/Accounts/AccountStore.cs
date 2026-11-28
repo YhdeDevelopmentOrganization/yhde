@@ -9,6 +9,17 @@ public sealed record User(Guid Id, string Email, bool EmailVerified, string Name
 public sealed record UserSession(Guid Id, Guid UserId, string Kind, string Device, string Ip, DateTimeOffset Created, DateTimeOffset LastSeen, DateTimeOffset Expires);
 public sealed record LinkedProvider(string Provider, string Email, DateTimeOffset Created);
 
+// Who someone is in GitHub snapshots (github_snapshots.md §4). They can be
+// named as a co-author only with a GitHub account whose username is known and
+// with credit allowed for that project; the address is GitHub's no-reply one,
+// so no real email ever goes into the history.
+public sealed record GitIdentity(Guid UserId, string Name, string GitHubId, string GitHubLogin, bool Allowed)
+{
+    public bool HasGitHub => GitHubId.Length > 0 && GitHubLogin.Length > 0;
+    public bool CanCredit => HasGitHub && Allowed;
+    public string Email => $"{GitHubId}+{GitHubLogin}@users.noreply.github.com";
+}
+
 // Accounts in PostgreSQL (007_accounts.sql). Tokens (sessions, email links)
 // are stored only as SHA-256 hashes; this class never sees a password, only
 // its Argon2id hash.
@@ -212,16 +223,55 @@ public sealed class AccountStore(Database db)
             new { provider, providerUserId }, cancellationToken: ct));
     }
 
-    public async Task LinkProviderAsync(Guid userId, string provider, string providerUserId, string email, CancellationToken ct)
+    public async Task LinkProviderAsync(Guid userId, string provider, string providerUserId, string email, CancellationToken ct, string login = "")
     {
         await using var conn = await db.OpenAsync(ct);
         await conn.ExecuteAsync(new CommandDefinition(
             """
-            INSERT INTO oauth_links (provider, provider_user_id, user_id, email) VALUES (@provider, @providerUserId, @userId, @email)
+            INSERT INTO oauth_links (provider, provider_user_id, user_id, email, login) VALUES (@provider, @providerUserId, @userId, @email, @login)
             ON CONFLICT (provider, provider_user_id) DO NOTHING
             """,
-            new { provider, providerUserId, userId, email = NormalizeEmail(email) }, cancellationToken: ct));
+            new { provider, providerUserId, userId, email = NormalizeEmail(email), login }, cancellationToken: ct));
         await AuditAsync(conn, "account.provider_linked", userId, new { provider }, ct);
+    }
+
+    public async Task SetProviderLoginAsync(string provider, string providerUserId, string login, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        await conn.ExecuteAsync(new CommandDefinition(
+            "UPDATE oauth_links SET login = @login WHERE provider = @provider AND provider_user_id = @providerUserId AND login <> @login",
+            new { provider, providerUserId, login }, cancellationToken: ct));
+    }
+
+    // Allowing (or not) to be named in a project's GitHub snapshots.
+    public async Task SetGitCreditAsync(Guid projectId, Guid userId, bool allowed, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        await conn.ExecuteAsync(new CommandDefinition(
+            allowed
+                ? "INSERT INTO git_credit (project_id, user_id) VALUES (@projectId, @userId) ON CONFLICT DO NOTHING"
+                : "DELETE FROM git_credit WHERE project_id = @projectId AND user_id = @userId",
+            new { projectId, userId }, cancellationToken: ct));
+    }
+
+    // Names, GitHub accounts and the credit choice of the people in a change list.
+    public async Task<Dictionary<Guid, GitIdentity>> GitIdentitiesAsync(Guid projectId, IReadOnlyCollection<Guid> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0) return [];
+        await using var conn = await db.OpenAsync(ct);
+        var rows = await conn.QueryAsync<(Guid user_id, string display_name, string? github_id, string? github_login, bool allowed)>(new CommandDefinition(
+            """
+            SELECT u.user_id, u.display_name, g.provider_user_id AS github_id, g.login AS github_login,
+                   EXISTS (SELECT 1 FROM git_credit c WHERE c.project_id = @projectId AND c.user_id = u.user_id) AS allowed
+            FROM users u
+            LEFT JOIN oauth_links g ON g.user_id = u.user_id AND g.provider = 'github'
+            WHERE u.user_id = ANY(@ids)
+            """,
+            new { projectId, ids = ids.ToArray() }, cancellationToken: ct));
+        var found = new Dictionary<Guid, GitIdentity>();
+        foreach (var r in rows)
+            found[r.user_id] = new GitIdentity(r.user_id, r.display_name, r.github_id ?? "", r.github_login ?? "", r.allowed);
+        return found;
     }
 
     public async Task<IReadOnlyList<LinkedProvider>> ProvidersAsync(Guid userId, CancellationToken ct)

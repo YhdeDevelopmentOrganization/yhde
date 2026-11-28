@@ -224,6 +224,51 @@ public static class DeviceEndpoints
             });
         });
 
+        // Who changed the project since a point of its log, and who of them
+        // can be credited in a GitHub snapshot (github_snapshots.md §4).
+        api.MapGet("/editor/changes", async (Guid project, long since, HttpContext ctx, AccountStore accounts, TeamStore teams,
+            IProjectStore projects, ProjectChanges changes, CancellationToken ct) =>
+        {
+            if (await EditorAsync(ctx, accounts, ct) is not { } s) return Results.Problem("Sign in again.", statusCode: 401);
+            if (!(await teams.ProjectsForAsync(s.User.Id, ct)).Any(m => m.ProjectId == project) || await projects.GetAsync(project, ct) is not { } p)
+                return Results.Problem("Not one of your projects.", statusCode: 404);
+            var r = await changes.SinceAsync(p.MainBranchId, Math.Max(0, since), ct);
+            var ids = r.People.Select(x => x.UserId).Append(s.User.Id).Distinct().ToList();
+            var who = await accounts.GitIdentitiesAsync(project, ids, ct);
+            var me = who.GetValueOrDefault(s.User.Id);
+            return Results.Ok(new
+            {
+                head = r.Head,
+                you = new { github = me?.HasGitHub == true ? me.GitHubLogin : "", allowed = me?.Allowed == true },
+                // Only people who can be credited carry an address; the others
+                // are listed by name with why not, so nobody wonders.
+                people = r.People.Where(x => x.UserId != s.User.Id).Select(x =>
+                {
+                    var id = who.GetValueOrDefault(x.UserId);
+                    return new
+                    {
+                        name = id?.Name is { Length: > 0 } n ? n : "A teammate",
+                        changes = x.Changes,
+                        files = x.Files,
+                        credit = id?.CanCredit == true,
+                        github = id?.CanCredit == true ? id.GitHubLogin : "",
+                        email = id?.CanCredit == true ? id.Email : "",
+                        why = id is null ? "joined with a code" : !id.HasGitHub ? "no GitHub linked" : !id.Allowed ? "hasn't allowed it" : "",
+                    };
+                }),
+            });
+        });
+
+        // Allow (or stop) being named in this project's GitHub snapshots.
+        api.MapPost("/editor/git-credit", async (GitCreditRequest r, HttpContext ctx, AccountStore accounts, TeamStore teams, CancellationToken ct) =>
+        {
+            if (await EditorAsync(ctx, accounts, ct) is not { } s) return Results.Problem("Sign in again.", statusCode: 401);
+            if (!(await teams.ProjectsForAsync(s.User.Id, ct)).Any(m => m.ProjectId == r.Project))
+                return Results.Problem("Not one of your projects.", statusCode: 404);
+            await accounts.SetGitCreditAsync(r.Project, s.User.Id, r.Allowed, ct);
+            return Results.Ok(new { ok = true, allowed = r.Allowed });
+        });
+
         api.MapPost("/editor/sign-out", async (HttpContext ctx, AccountStore accounts, EditorTokens editors, CancellationToken ct) =>
         {
             if (Bearer(ctx) is { } token) await accounts.RevokeTokenAsync(token, ct);
@@ -237,6 +282,8 @@ public static class DeviceEndpoints
         var h = ctx.Request.Headers.Authorization.ToString();
         return h.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? h[7..].Trim() : null;
     }
+
+    public sealed record GitCreditRequest(Guid Project, bool Allowed);
 
     private static async Task<(UserSession Session, User User)?> EditorAsync(HttpContext ctx, AccountStore accounts, CancellationToken ct) =>
         Bearer(ctx) is { } token && EditorTokens.LooksLikeToken(token) ? await accounts.SessionAsync(token, "editor", ct) : null;
