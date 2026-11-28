@@ -67,6 +67,7 @@ builder.Services.AddSingleton<YHDE.Server.Site.SiteStore>();
 // Accounts and sign-in (ADR 0015).
 builder.Services.AddSingleton(YHDE.Server.Accounts.AccountOptions.From(builder.Configuration));
 builder.Services.AddSingleton<YHDE.Server.Accounts.AccountStore>();
+builder.Services.AddSingleton<YHDE.Server.Projects.ProjectChanges>();
 builder.Services.AddSingleton<YHDE.Server.Accounts.AccountService>();
 builder.Services.AddSingleton<YHDE.Server.Accounts.OAuth>();
 builder.Services.AddSingleton<YHDE.Server.Teams.TeamStore>();

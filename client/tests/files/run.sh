@@ -7,6 +7,9 @@
 #      once it can.
 #   b  B cannot overwrite a file it has; its copy is then touched. B never
 #      sends its old bytes back.
+#   g  What is shared: an add-on's .bin folder is, .vscode, what .gitignore
+#      and .yhdeignore leave out and ~ library copies are not. A .blend kept
+#      as a plain file arrives and is not imported over and over.
 #   j  B's editor dies while it writes a teammate's add-on, then starts again.
 #      B deletes nothing for A, says Godot closed unexpectedly, and ends with
 #      the whole add-on.
@@ -86,6 +89,16 @@ pkill -f -- "--path $WORK/proj_a" 2>/dev/null || true
 chmod -R u+w "$WORK/proj_b" 2>/dev/null || true
 
 grep -hE "^\[files" "$WORK/a.log" "$WORK/b.log" || true
+# A .import without import results must never be read as if it had them.
+if grep -q 'section "deps" and key "dest_files"' "$WORK/a.log" "$WORK/b.log"; then
+  python3 - "$WORK/shared" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "b.failures.json")
+f = json.load(open(p)) if os.path.exists(p) else []
+f.append("B: the editor log has dest_files errors (a .import read for import results it does not have)")
+json.dump(f, open(p, "w"))
+PY
+fi
 echo "exit codes: A first run $RA1, B first run $RB1 (stopped on purpose), B second run $RB2"
 python3 - "$WORK/shared" <<'PY'
 import json, os, sys

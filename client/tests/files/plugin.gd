@@ -184,6 +184,7 @@ func _run() -> void:
 	await phase_a()
 	await phase_b()
 	await phase_names()
+	await phase_g()
 	await phase_j()
 	if role == "a":
 		await phase_k_a()
@@ -308,6 +309,59 @@ func phase_names() -> void:
 	DirAccess.remove_absolute(WINDOWS_NAME)
 	await scans()
 	mark("n1")
+
+
+# Phase g: what is shared. Add-ons' dot folders are, folders of a computer's
+# tools are not, nor what .gitignore or .yhdeignore leave out, nor the
+# editor's ~ copies of libraries. A .blend kept as a plain file is written and
+# never imported again and again.
+
+const G_SHARED := ["res://addons/vend/.bin/linux/lib.txt", "res://addons/vend/.bin/windows/lib.txt", "res://notes/public.txt",
+	"res://hands/hand.blend", "res://hands/hand.blend.import"]
+const G_SKIPPED := ["res://builds/game.txt", "res://addons/vend/.bin/windows/~lib.txt", "res://.vscode/settings.json",
+	"res://notes/private.txt"]
+const KEEP_IMPORT := "[remap]\n\nimporter=\"keep\"\n"
+
+func phase_g() -> void:
+	if role == "a":
+		write_text("res://.gitignore", "/builds/\n")
+		write_text("res://.yhdeignore", "notes/private.txt\n")
+		await scans()
+		for p in G_SHARED + G_SKIPPED:
+			write_text(p, KEEP_IMPORT if p.ends_with(".import") else "from A: " + p)
+		scan_now()
+		await scans()
+		await scans()
+		for p in G_SKIPPED:
+			if not sent_for(p, ["RegisterAsset", "UpdateAsset"]).is_empty():
+				fail("shared %s" % p)
+		mark("g1")
+		await wait_marker("b", "g2")
+		await scans()
+		for p in G_SHARED + G_SKIPPED:
+			if not FileAccess.file_exists(p):
+				fail("lost %s" % p)
+		return
+	await wait_marker("a", "g1")
+	await until(func() -> bool: return G_SHARED.all(func(p: String) -> bool: return FileAccess.file_exists(p)), 90, "the shared phase g files")
+	await settle()
+	await scans()
+	await scans()
+	for p in G_SKIPPED:
+		if FileAccess.file_exists(p):
+			fail("received %s, which should not be shared" % p)
+	# Its own build output stays its own too.
+	write_text("res://builds/b_export.txt", "B's export")
+	await scans()
+	await scans()
+	if not sent_for("res://builds/", ["RegisterAsset", "UpdateAsset"]).is_empty():
+		fail("shared its own build output that .gitignore leaves out")
+	for n in notices:
+		if n.contains("imported again and again"):
+			fail("hand.blend was imported over and over: " + n)
+	if FileAccess.get_file_as_string("res://hands/hand.blend.import") != KEEP_IMPORT:
+		fail("hand.blend.import changed: %s" % FileAccess.get_file_as_string("res://hands/hand.blend.import"))
+	mark("g2")
 
 
 # Phase j: B's editor dies while it writes A's add-on.

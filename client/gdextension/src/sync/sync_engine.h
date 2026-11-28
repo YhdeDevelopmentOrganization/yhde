@@ -216,14 +216,16 @@ private:
 	std::unordered_map<uint64_t, std::unordered_set<std::string>> animated_;
 	double animated_built_ = -100.0;
 	// Nodes that change every frame on their own (tool scripts, playing
-	// animations): their shadow follows them each frame so an editor action
-	// never carries their drift.
+	// animations): their shadow follows them, as many as fit in each frame's
+	// budget, so an editor action never carries their drift.
 	struct Drifter {
 		uint64_t node = 0;
 		bool whole = false; // every property (tool script) or only animated ones
 	};
 	std::vector<Drifter> drifters_;
 	double drifters_built_ = -100.0;
+	size_t drifter_next_ = 0; // where the next frame's share of drifters starts
+	double idle_interval_ = 1.0; // grows when the idle scan of a big scene is slow
 	// Open scenes edited here or by a peer, whose instances elsewhere follow.
 	std::map<godot::String, double> instance_refresh_at_;
 	// Detached nodes waiting to be freed. The editor keeps the selection of a

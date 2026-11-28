@@ -76,9 +76,11 @@ public static class AssetRules
     public static bool IsProtected(string? path) =>
         path == "res://project.godot";
 
-    // res://relative/path: no traversal, no hidden folders (.godot holds
-    // per-machine caches, .git hooks would run code), not the YHDE add-on.
-    // The one exception is a file directly in .godot/imported/.
+    // res://relative/path: no traversal, no folders of this computer's tools
+    // (.godot holds per-machine caches, .git hooks would run code), not the
+    // YHDE add-on. Other folders starting with a dot are project files: add-ons
+    // keep their libraries in them (.bin). The one exception is a file
+    // directly in .godot/imported/.
     public static bool IsValidPath(string? path)
     {
         if (string.IsNullOrEmpty(path) || path.Length > MaxPathLength) return false;
@@ -101,7 +103,7 @@ public static class AssetRules
             if (segment.Trim() != segment || segment.EndsWith('.')) return false; // Windows cannot store these
             if (!WindowsCanStore(segment)) return false;
             var isDirectory = i < segments.Length - 1;
-            if (isDirectory && segment.StartsWith('.')) return false;
+            if (isDirectory && IsMachineFolder(segment)) return false;
         }
         if (relative.StartsWith("addons/yhde/", StringComparison.OrdinalIgnoreCase)) return false;
         return !IsMachineFile(segments[^1]);
@@ -122,6 +124,16 @@ public static class AssetRules
         return !DeviceNames.Contains(stem);
     }
 
+    // Folders that only hold one computer's tools and caches. The editor's
+    // AssetSync::is_machine_folder has the same list.
+    private static readonly string[] MachineFolders =
+        [".godot", ".import", ".mono", ".git", ".svn", ".hg", ".bzr", ".jj", ".vs", ".vscode",
+         ".idea", ".fleet", ".gradle", ".cache", ".venv", ".trash", ".trashes", ".fseventsd", ".spotlight-v100",
+         ".temporaryitems", ".yhde"];
+
+    public static bool IsMachineFolder(string name) =>
+        name.StartsWith('.') && MachineFolders.Contains(name.ToLowerInvariant());
+
     // Per-machine and temporary files, never shared (the editor skips them
     // too; client/tests/gate/path_rules.json holds the rules both sides check).
     public static bool IsMachineFile(string name)
@@ -129,7 +141,9 @@ public static class AssetRules
         var lower = name.ToLowerInvariant();
         return lower is ".ds_store" or "thumbs.db" or "desktop.ini" or "override.cfg"
             || lower.EndsWith(".tmp", StringComparison.Ordinal) || lower.EndsWith('~') || lower.EndsWith(".swp", StringComparison.Ordinal)
-            || lower.EndsWith(".yhde-tmp", StringComparison.Ordinal);
+            || lower.EndsWith(".yhde-tmp", StringComparison.Ordinal)
+            // The editor's copies of GDExtension libraries on Windows (~name.dll), lock files.
+            || lower.StartsWith('~');
     }
 
     private static string? StringField(JsonElement root, string name) =>

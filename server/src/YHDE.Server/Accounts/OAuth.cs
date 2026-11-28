@@ -6,7 +6,8 @@ namespace YHDE.Server.Accounts;
 
 // Who a provider says the person is. Email is null unless the provider says
 // it is verified: an unverified address is never used to find an account.
-public sealed record ProviderProfile(string Provider, string Id, string? VerifiedEmail, string Name);
+// Login: the GitHub username ("" for Google), for commits linked to the profile.
+public sealed record ProviderProfile(string Provider, string Id, string? VerifiedEmail, string Name, string Login = "");
 
 // GitHub and Google sign-in: the authorization code flow with PKCE and a
 // one-time state bound to the browser by a cookie (ADR 0015). Provider secrets
@@ -114,7 +115,7 @@ public sealed class OAuth(AccountOptions options, IHttpClientFactory http)
             foreach (var e in emails.RootElement.EnumerateArray())
                 if (e.TryGetProperty("primary", out var p) && p.GetBoolean() && e.TryGetProperty("verified", out var v) && v.GetBoolean())
                     email = Str(e, "email");
-        return new ProviderProfile("github", idProp.GetRawText(), email, name);
+        return new ProviderProfile("github", idProp.GetRawText(), email, name, Str(user.RootElement, "login") ?? "");
     }
 
     private static async Task<ProviderProfile?> GoogleAsync(HttpClient client, string token, CancellationToken ct)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/asset_worker.h"
+#include "assets/ignore_rules.h"
 #include "core/state_file.h"
 #include "core/uuid.h"
 #include "sync/scene_document.h"
@@ -158,6 +159,23 @@ public:
 	// shared on purpose (caches, the add-on, temporary files), else a reason
 	// to show (a name the server would refuse).
 	static godot::String exclusion_reason(const godot::String &path);
+	// Folders that only hold this computer's tools and caches (.godot, .git,
+	// .vscode, .gradle...). Other folders starting with a dot are project
+	// files like any other: add-ons keep their libraries in them (.bin).
+	static bool is_machine_folder(const godot::String &name);
+	// A folder's files and folders, hidden ones too (.gitignore, .bin/).
+	// DirAccess::get_files_at() leaves hidden ones out.
+	static godot::PackedStringArray files_in(const godot::String &dir);
+	static godot::PackedStringArray dirs_in(const godot::String &dir);
+	// Left out by the project's .gitignore files (the root one and those in
+	// folders below it): build output, exports, the Android build folder.
+	// project.godot, .gitignore files and shared import results never are.
+	bool ignored(const godot::String &path);
+	// Not shared from here and not written here: excluded or ignored.
+	bool skipped(const godot::String &path) { return excluded(path) || ignored(path); }
+	// The importer named in a file's .import ("" without one). "keep" and
+	// "skip" mean the editor never imports the file.
+	static godot::String importer_of(const godot::String &source);
 	// The YHDE add-on itself and project.godot can never be removed through
 	// the log: losing either would disconnect or break every editor.
 	static bool protected_from_delete(const godot::String &path);
@@ -178,6 +196,10 @@ private:
 		int64_t size = 0;
 		int64_t mtime = 0;
 		std::string base; // the log hash this content stands for ("" = a local change)
+		// A scan saw the file on disk after it was last written here. Only
+		// then can its disappearance be someone's deletion: a file that
+		// vanished before any scan saw it never really arrived.
+		bool seen = true;
 	};
 	struct Pending {
 		std::string hash; // "" = delete
@@ -204,7 +226,7 @@ private:
 
 	void scan_step(double now);
 	void finish_pass(double now);
-	void observe(const godot::String &path, int64_t size, int64_t mtime, double now);
+	void observe(const godot::String &path, int64_t size, int64_t mtime, double now, double unix_now);
 	void on_result(AssetResult &r, double now);
 	void evaluate(const godot::String &path, double now, bool urgent, int depth = 0, Proof proof = Proof::Derive);
 	// Share a file now if the log does not have its current bytes (a
@@ -224,6 +246,8 @@ private:
 			bool before_doc = false);
 	void need_blob(const std::string &hash, const godot::String &path, int64_t size);
 	bool local_copy(const std::string &hash, godot::String &from);
+	// Paths on disk that last hashed to `hash`. Rebuilt once a frame, or after a write.
+	const std::vector<godot::String> *paths_with(const std::string &hash);
 	// "" when written, else why not.
 	godot::String write_blob(const godot::String &path, const std::string &hash, int64_t size);
 	void note_unwritten(const godot::String &path, const std::string &hash, int64_t size, int64_t seq, const godot::String &reason);
@@ -251,6 +275,33 @@ private:
 	static inline int64_t stop_after_writes_ = -1;
 #endif
 	std::set<godot::String> unshareable_; // told once each
+	struct IgnoreFile {
+		int64_t mtime = 0;     // .gitignore
+		int64_t own_mtime = 0; // .yhdeignore
+		IgnoreRules rules;
+	};
+	const IgnoreRules *ignore_rules_at(const godot::String &dir);
+	bool ignored_one(const godot::String &rel, bool is_dir);
+	std::map<godot::String, IgnoreFile> ignore_files_; // folder -> its .gitignore
+	std::map<godot::String, bool> ignore_dirs_;        // folder -> has a .gitignore (cleared every scan pass)
+	std::unordered_map<std::string, std::vector<godot::String>> by_hash_;
+	double by_hash_at_ = -1.0;
+	bool by_hash_dirty_ = true;
+	double scan_started_ = 0.0;
+	// Loop guards: a broken file must never keep the editor busy forever.
+	struct Burst {
+		double since = 0.0;
+		int count = 0;
+	};
+	// True when this happened more than `limit` times within `window` seconds.
+	static bool too_often(Burst &b, double now, double window, int limit);
+	bool request_editor_scan();
+	double last_editor_scan_ = -100.0;
+	std::map<godot::String, Burst> reimports_;   // source -> imports YHDE asked for
+	std::map<godot::String, std::string> reimported_hash_; // source -> bytes of its last import
+	std::map<godot::String, Burst> echoes_;      // path -> sent right after a teammate's version arrived
+	std::map<godot::String, double> received_at_; // path -> when a teammate's version was written
+	std::map<godot::String, double> paused_;     // path -> not sent again before this time
 	void release_accepted_code();
 	godot::String incoming_path(const std::string &hash) const;
 	static godot::String global(const godot::String &path);

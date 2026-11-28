@@ -6,6 +6,7 @@ extends MarginContainer
 ##   messages    what is wrong and what to do (only when something is)
 ##   sign-in     your account, or an invite code (only while offline)
 ##   files       transfers in progress, deletions waiting for a decision
+##               (the sign-in card also holds the GitHub snapshots)
 ##   tabs        People · Chat · Comments · Activity
 
 signal sign_in_requested
@@ -44,6 +45,7 @@ const Avatar := preload("avatar.gd")
 const ChatPanel := preload("chat_panel.gd")
 const CommentsPanel := preload("comments_panel.gd")
 const SyncNotices := preload("sync_notices.gd")
+const GithubSnapshot := preload("github_snapshot.gd")
 const MAX_ACTIVITY := 40
 ## The options menu: what you want to see of others.
 const OPTION_ITEMS := [
@@ -158,6 +160,8 @@ var _header: Control
 var _pages_box: Control
 var _first_run_on := false # ui/first_run.gd is shown instead of the usual content
 var _invite_people: Button
+var _snapshots: VBoxContainer # with the account card, in the Team tab while connected
+var snapshot: VBoxContainer # ui/github_snapshot.gd
 
 
 func _init() -> void:
@@ -591,6 +595,12 @@ func _build_signin() -> PanelContainer:
 	_trust_check.toggled.connect(func(on: bool) -> void: trust_code_toggled.emit(on))
 	_advanced.add_child(_trust_check)
 	col.add_child(_advanced)
+	_snapshots = VBoxContainer.new()
+	_snapshots.add_theme_constant_override("separation", int(Style.px(8)))
+	_snapshots.add_child(Style.hairline())
+	snapshot = GithubSnapshot.new()
+	_snapshots.add_child(snapshot)
+	col.add_child(_snapshots)
 	return Style.panel(col, Style.card(0.04, 8, Vector4(12, 10, 12, 12)))
 
 
@@ -1095,6 +1105,9 @@ func set_state(state: int, text: String, detail: String) -> void:
 		home.add_child(_signed_in)
 		if offline:
 			_signin_col.move_child(_signed_in, 1)
+	if _snapshots.get_parent() != home:
+		_snapshots.get_parent().remove_child(_snapshots)
+		home.add_child(_snapshots)
 	_leave_button.visible = not offline
 	_tabs.visible = not offline and not _first_run_on
 	_pages_box.visible = not _first_run_on

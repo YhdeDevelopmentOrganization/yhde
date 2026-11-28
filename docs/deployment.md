@@ -132,12 +132,18 @@ tab and released there ([onboarding.md](onboarding.md)).
 - The `backup` container dumps the whole database (`pg_dump`, compressed)
   once a day and when it starts, into `deploy/backups/`, keeping 14 days
   (`KEEP_DAYS`).
-- It also copies every new blob to `deploy/backups/blobs`. Blobs never
-  change, so this is a complete incremental copy of the files.
+- It also keeps `deploy/backups/blobs` the same as the server's blobs. Blobs
+  never change, so only new ones are copied. When the server has compressed
+  a blob (`<hash>.br`), the backup keeps only that form, not both.
+- A blob the server no longer has (its project was deleted) moves to
+  `deploy/backups/blobs-gone` and is deleted after `KEEP_DAYS`, when no kept
+  dump can refer to it any more.
 - The backups folder is mounted read-only into the server, so the admin page
   can show the latest backups.
-- Restoring means restoring the database dump and the blob copy. Everything
-  else is rebuilt from the log.
+- Restoring means restoring the database dump and copying both `blobs` and
+  `blobs-gone` into the `blobs` volume's `sha256` folder. The server's sweep
+  removes the files the restored log no longer uses. Everything else is
+  rebuilt from the log.
 
 Not done yet: the backups are on the same disk as the server. Copy them to
 another machine (for example a Hetzner Storage Box) or turn on the provider's

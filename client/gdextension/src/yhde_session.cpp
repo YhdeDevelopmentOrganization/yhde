@@ -45,7 +45,7 @@ const char *kDefaultUrl = "ws://127.0.0.1:5000/ws";
 const char *kDefaultProject = "ffffffff-0000-0000-0000-000000000001";
 const char *kDefaultBranch = "ffffffff-0000-0000-0000-000000000002";
 // Keep in step with addons/yhde/plugin.cfg and the server's ServerInfo.Version.
-const char *kAddonVersion = "0.7.4";
+const char *kAddonVersion = "0.7.5";
 constexpr size_t kMaxSocialBody = 64 * 1024;
 
 constexpr double kPresenceInterval = 1.0 / 15.0;
@@ -408,15 +408,15 @@ bool YhdeSession::check_join() {
 	while (!dirs.empty() && local < 20000) {
 		String dir = dirs.back();
 		dirs.pop_back();
-		PackedStringArray sub = DirAccess::get_directories_at(dir);
+		PackedStringArray sub = yhde::AssetSync::dirs_in(dir);
 		for (int64_t i = 0; i < sub.size(); i++) {
-			if (sub[i].begins_with(".") || (dir == "res://" && sub[i] == "addons")) continue;
+			if (yhde::AssetSync::is_machine_folder(sub[i]) || (dir == "res://" && sub[i] == "addons")) continue;
 			dirs.push_back(dir.path_join(sub[i]));
 		}
-		PackedStringArray files = DirAccess::get_files_at(dir);
+		PackedStringArray files = yhde::AssetSync::files_in(dir);
 		for (int64_t i = 0; i < files.size(); i++) {
 			String path = dir.path_join(files[i]);
-			if (path == "res://project.godot" || path.ends_with(".import") || path.ends_with(".uid") || yhde::AssetSync::excluded(path)) continue;
+			if (path == "res://project.godot" || path.ends_with(".import") || path.ends_with(".uid") || asset_.skipped(path)) continue;
 			local++;
 			if (project_files.count(path)) shared++;
 		}
