@@ -40,7 +40,13 @@ namespace {
 constexpr double kRefreshInterval = 0.5; // how often open tabs are re-checked
 constexpr double kSettleDelay = 0.3;     // engine drift window after adopt/apply
 constexpr int kFollowUpFrames = 2;       // deferred parts of an action land within a frame or two
-constexpr double kDrifterRebuild = 0.5;  // how often the set of self-changing nodes is refreshed
+constexpr double kDrifterRebuild = 2.0;  // how often the set of self-changing nodes is refreshed
+// Following self-changing nodes gets at most this much of each frame. Scenes
+// full of tool script nodes (XR rigs, add-on helpers) made every frame read
+// every property of every one of them; past the budget the rest follow on
+// the next frames.
+constexpr uint64_t kDrifterBudgetUsec = 1000;
+constexpr double kIdleShare = 0.02; // the idle scan may take this share of the editor's time
 constexpr double kIdleInterval = 1.0;    // edits made outside the undo history
 constexpr double kIdleQuiet = 0.25;      // no idle scan right after an action
 constexpr double kAnimatedRebuild = 2.0; // animation track targets are re-read this often
@@ -438,7 +444,12 @@ void SyncEngine::absorb_drifters(double now) {
 	}
 	if (drifters_.empty()) return;
 	refresh_touch();
-	for (const Drifter &d : drifters_) {
+	uint64_t start = Time::get_singleton()->get_ticks_usec();
+	if (drifter_next_ >= drifters_.size()) drifter_next_ = 0;
+	for (size_t done = 0; done < drifters_.size(); done++) {
+		if (done > 0 && Time::get_singleton()->get_ticks_usec() - start >= kDrifterBudgetUsec) break;
+		const Drifter &d = drifters_[drifter_next_];
+		drifter_next_ = (drifter_next_ + 1) % drifters_.size();
 		Node *n = Object::cast_to<Node>(ObjectDB::get_instance(d.node));
 		if (!n) continue;
 		// A drag in progress is the user's, not drift.
@@ -680,9 +691,10 @@ void SyncEngine::process(double now) {
 		}
 		for (const String &source : due) refresh_live_source(source);
 	}
-	if (followups_.empty() && now - last_idle_ >= kIdleInterval && now - last_action_ >= kIdleQuiet) {
+	if (followups_.empty() && now - last_idle_ >= idle_interval_ && now - last_action_ >= kIdleQuiet) {
 		last_idle_ = now;
 		run_idle_scan();
+		idle_interval_ = std::clamp(last_scan_ms_ / 1000.0 / kIdleShare, kIdleInterval, 10.0);
 	}
 }
 
