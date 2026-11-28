@@ -91,7 +91,24 @@ if it doesn't have it, checks the hash and writes the file. The routes are in
   FBX2glTF), the import result in `.godot/imported/` (`dest_files` and the
   `.md5`) is shared with the source, and receivers use it instead of importing
   again. Teammates don't need Blender. These are the only `.godot` files the
-  server accepts.
+  server accepts. A file whose `.import` says `importer="keep"` or `"skip"`
+  (the godot-xr-tools hand `.blend` files) is never imported, waited for or
+  imported again.
+- What is shared. Folders that only hold one computer's tools and caches are
+  never shared: `.godot`, `.import`, `.mono`, `.git`, `.svn`, `.hg`, `.bzr`,
+  `.jj`, `.vs`, `.vscode`, `.idea`, `.fleet`, `.gradle`, `.cache`, `.venv`,
+  `.yhde` and the system trash folders. Other folders that start with a dot
+  are shared like any other (add-ons such as OpenXR Vendors keep their
+  libraries in `.bin/`). Files whose name starts with `~` are never shared:
+  on Windows the editor loads a copy of each GDExtension library named
+  `~name.dll` next to it.
+- `.gitignore`. What the project's `.gitignore` files leave out (the root one
+  and those in folders below it) is not shared and not written: exports,
+  `/android/`, build output. A `.yhdeignore` next to a `.gitignore` uses the
+  same rules and is read after it, so it can leave out more or bring back
+  (`!`) what git leaves out. `project.godot`, the ignore files themselves and
+  shared import results are never ignored. Files the log already has that are
+  ignored here are simply left alone; nobody's copy is deleted.
 - Open scenes and resources travel as operations. Their bytes are shared when
   they first appear and when they change outside the editor. Files the engine
   writes itself are taken in, never sent again.
@@ -105,7 +122,11 @@ if it doesn't have it, checks the hash and writes the file. The routes are in
   editor and the server both refuse that.
 - A file is deleted for the team only when this editor had it with the
   log's bytes (or made it) and it then disappeared
-  ([ADR 0018](adr/0018-deletions-need-proof.md)). A file the editor could not
+  ([ADR 0018](adr/0018-deletions-need-proof.md)). A file written here from
+  the log counts as had only once a scan has found it on disk at least two
+  seconds after the write: the editor removes some files right after they
+  appear (an orphaned `.import` or `.uid`), and a file that vanished before
+  any scan saw it never really arrived. It is fetched again instead. A file the editor could not
   write (a read-only folder, a full disk, a locked file) is "not written
   here": the panel lists it with the reason, the editor tries again, and
   nothing is sent for it from this editor until the log's version is written
@@ -131,6 +152,25 @@ if it doesn't have it, checks the hash and writes the file. The routes are in
   never shared as a deletion.
 - If the log is ahead of what an editor applied and nothing is waiting, the
   editor re-syncs after a few seconds.
+- `project.godot`. A teammate's version is applied setting by setting.
+  Which add-ons are enabled, and whether Blender and FBX2glTF import is on,
+  stay as they are on each computer (an editor without Blender offers to turn
+  `.blend` import off, which must not turn it off for everyone). Settings the
+  editor reads only when it starts (XR, renderer, rendering driver, physics
+  engine, autoloads) are applied and the person is told to restart. The
+  main scene, the icon and the autoload scripts go into the log before
+  `project.godot` (`"d"`), so no editor points at a file it lacks.
+- Loop guards. A file YHDE asked the editor to import more than three times a
+  minute with the same bytes is left alone for the rest of that minute, with
+  a notice. A file
+  that changes again each time a teammate's version arrives (an import, a
+  tool script or another program rewrites it) is sent back at most three
+  times a minute, then not for two minutes, with a notice. The editor is
+  asked to rescan the project at most every two seconds.
+- Cost. A scan pass takes at most 1.5 ms of each frame and waits four times
+  as long as it took before the next pass (1 to 10 seconds). Files are
+  looked up by hash through an index, not by going through every file.
+  Four transfers run side by side.
 
 ## 6. Checks
 

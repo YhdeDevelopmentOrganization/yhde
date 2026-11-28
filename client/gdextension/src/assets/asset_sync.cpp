@@ -8,6 +8,7 @@
 #include <godot_cpp/classes/editor_file_system.hpp>
 #include <godot_cpp/classes/editor_interface.hpp>
 #include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
@@ -29,7 +30,27 @@ namespace yhde {
 namespace {
 
 constexpr double kScanInterval = 1.0;
-constexpr int kDirsPerStep = 24;
+// A pass over a big project takes many frames: each frame scans for at most
+// this long, and the next pass waits at least a few times as long as this
+// one took, so the scan never costs more than a small part of the editor's time.
+constexpr int64_t kScanBudgetUsec = 1500;
+constexpr double kScanPauseFactor = 4.0;
+constexpr double kScanIntervalMax = 10.0;
+// A file written here counts as seen once a scan finds it this long after
+// the write. The editor removes files of its own right after they appear
+// (orphaned .import and .uid files): those are no one's deletion.
+constexpr double kSeenAfter = 2.0;
+// Loop guards. The editor is asked to rescan the project at most this often.
+constexpr double kEditorScanGap = 2.0;
+// A file imported again and again with the same bytes (an import that
+// rewrites its own .import, a broken model) is left alone after this many
+// imports a minute.
+constexpr int kReimportsPerMinute = 3;
+// A file sent back within this long after a teammate's version arrived is an
+// echo; this many echoes a minute pause sending it for a while.
+constexpr double kEchoWindow = 5.0;
+constexpr int kEchoesPerMinute = 3;
+constexpr double kEchoPause = 120.0;
 constexpr double kHotSeconds = 2.0;      // mtime has 1 s resolution: re-hash files this fresh
 // A file the editor imports is shared once its .import exists, so its uid is
 // the same everywhere. Imports of big models (Blender, FBX) take a while; a
@@ -144,17 +165,151 @@ String AssetSync::exclusion_reason(const String &path) {
 		if (seg != seg.strip_edges() || seg.ends_with(".")) return "a name in its path starts or ends with a space, or ends with a dot";
 		String windows = windows_name_problem(seg);
 		if (!windows.is_empty()) return windows;
-		if (i + 1 < parts.size() && seg.begins_with(".")) return "skip"; // .godot, .git, editor folders
+		if (i + 1 < parts.size() && is_machine_folder(seg)) return "skip"; // .godot, .git, editor folders
 	}
 	String lower = rel.get_file().to_lower();
-	// Per-machine and temporary files (the server refuses them too).
+	// Per-machine and temporary files (the server refuses them too). On
+	// Windows the editor loads a copy of each GDExtension library named
+	// ~name.dll next to it; Office and others keep ~ lock files.
 	if (lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || lower == "override.cfg") return "skip";
+	if (lower.begins_with("~")) return "skip";
 	if (lower.ends_with(".tmp") || lower.ends_with("~") || lower.ends_with(".swp") || lower.ends_with(".yhde-tmp")) return "skip";
 	return String();
 }
 
 bool AssetSync::excluded(const String &path) {
 	return !exclusion_reason(path).is_empty();
+}
+
+bool AssetSync::too_often(Burst &b, double now, double window, int limit) {
+	if (now - b.since > window) {
+		b.since = now;
+		b.count = 0;
+	}
+	return ++b.count > limit;
+}
+
+bool AssetSync::request_editor_scan() {
+	EditorFileSystem *fs = efs();
+	if (!fs || fs->is_scanning() || now_ - last_editor_scan_ < kEditorScanGap) return false;
+	last_editor_scan_ = now_;
+	fs->scan();
+	return true;
+}
+
+PackedStringArray AssetSync::files_in(const String &dir) {
+	Ref<DirAccess> d = DirAccess::open(dir);
+	if (d.is_null()) return PackedStringArray();
+	d->set_include_hidden(true);
+	return d->get_files();
+}
+
+PackedStringArray AssetSync::dirs_in(const String &dir) {
+	Ref<DirAccess> d = DirAccess::open(dir);
+	if (d.is_null()) return PackedStringArray();
+	d->set_include_hidden(true);
+	return d->get_directories();
+}
+
+// Whether the editor's FileSystem dock ever lists this folder. It skips
+// folders that start with a dot and those with a .gdignore (and all below
+// them): waiting for its scan to find one of those waited forever.
+static bool editor_indexes(const String &dir) {
+	String rel = dir.trim_prefix("res://");
+	PackedStringArray parts = rel.split("/", false);
+	String at = "res://";
+	for (int64_t i = 0; i < parts.size(); i++) {
+		if (parts[i].begins_with(".")) return false;
+		at = at.path_join(parts[i]);
+		if (FileAccess::file_exists(at.path_join(".gdignore"))) return false;
+	}
+	return true;
+}
+
+bool AssetSync::is_machine_folder(const String &name) {
+	if (!name.begins_with(".")) return false;
+	static const char *kFolders[] = { ".godot", ".import", ".mono", ".git", ".svn", ".hg", ".bzr", ".jj", ".vs", ".vscode",
+		".idea", ".fleet", ".gradle", ".cache", ".venv", ".trash", ".trashes", ".fseventsd", ".spotlight-v100",
+		".temporaryitems", ".yhde" };
+	String lower = name.to_lower();
+	for (const char *f : kFolders) {
+		if (lower == f) return true;
+	}
+	return false;
+}
+
+const IgnoreRules *AssetSync::ignore_rules_at(const String &dir) {
+	auto known = ignore_dirs_.find(dir);
+	if (known != ignore_dirs_.end() && !known->second) return nullptr;
+	// .yhdeignore has the same rules, read after .gitignore: it can leave out
+	// more, or bring back (!) what git leaves out.
+	String git = dir.path_join(".gitignore");
+	String own = dir.path_join(".yhdeignore");
+	if (known == ignore_dirs_.end()) {
+		bool has_git = FileAccess::file_exists(git);
+		bool has_own = FileAccess::file_exists(own);
+		ignore_dirs_[dir] = has_git || has_own;
+		if (!has_git && !has_own) {
+			ignore_files_.erase(dir);
+			return nullptr;
+		}
+		int64_t mtime = has_git ? int64_t(FileAccess::get_modified_time(git)) : -1;
+		int64_t own_mtime = has_own ? int64_t(FileAccess::get_modified_time(own)) : -1;
+		IgnoreFile &f = ignore_files_[dir];
+		if (f.mtime != mtime || f.own_mtime != own_mtime || f.rules.empty()) {
+			f.mtime = mtime;
+			f.own_mtime = own_mtime;
+			String text = has_git ? FileAccess::get_file_as_string(git) : String();
+			if (has_own) text += String("\n") + FileAccess::get_file_as_string(own);
+			f.rules.parse(std_of(text));
+		}
+	}
+	auto it = ignore_files_.find(dir);
+	return it != ignore_files_.end() && !it->second.rules.empty() ? &it->second.rules : nullptr;
+}
+
+bool AssetSync::ignored_one(const String &rel, bool is_dir) {
+	// Every folder on the way down can have a .gitignore; a deeper one has
+	// the last word. A file in an ignored folder stays ignored, as in git.
+	PackedStringArray parts = rel.split("/");
+	String dir = "res://";
+	int result = 0;
+	for (int64_t j = 0; j < parts.size(); j++) {
+		if (const IgnoreRules *rules = ignore_rules_at(dir)) {
+			std::string sub;
+			for (int64_t k = j; k < parts.size(); k++) {
+				if (k > j) sub += '/';
+				sub += std_of(parts[k]);
+			}
+			int v = rules->verdict(sub, is_dir);
+			if (v != 0) result = v;
+		}
+		dir = dir.path_join(parts[j]);
+	}
+	return result == 1;
+}
+
+bool AssetSync::ignored(const String &path) {
+	if (!path.begins_with("res://") || path == "res://project.godot" || is_imported_output(path)) return false;
+	if (path.get_file() == ".gitignore" || path.get_file() == ".yhdeignore") return false;
+	String rel = path.substr(6);
+	if (rel.is_empty()) return false;
+	PackedStringArray parts = rel.split("/");
+	String prefix;
+	for (int64_t i = 0; i < parts.size(); i++) {
+		prefix = i == 0 ? parts[0] : prefix + "/" + parts[i];
+		if (ignored_one(prefix, i + 1 < parts.size())) return true;
+	}
+	return false;
+}
+
+String AssetSync::importer_of(const String &source) {
+	String file = source + String(".import");
+	if (!FileAccess::file_exists(file)) return String();
+	Ref<ConfigFile> cf;
+	cf.instantiate();
+	if (cf->load(file) != OK || !cf->has_section_key("remap", "importer")) return String();
+	return String(cf->get_value("remap", "importer", String()));
 }
 
 bool AssetSync::is_asset_op(const std::string &type) {
@@ -186,12 +341,17 @@ PackedStringArray AssetSync::dependencies_of(const Dictionary &payload) {
 
 bool AssetSync::shares_import(const String &source) {
 	String ext = source.get_extension().to_lower();
-	if (ext == "blend") return true; // needs Blender (and gives different results per Blender version)
-	if (ext != "fbx") return false;
-	// FBX goes through the external FBX2glTF tool only when chosen per file.
+	if (ext != "blend" && ext != "fbx") return false;
 	Ref<ConfigFile> cf;
 	cf.instantiate();
-	if (cf->load(source + String(".import")) != OK) return false;
+	if (cf->load(source + String(".import")) != OK) return ext == "blend";
+	// Kept as a plain file or skipped: the editor never imports it, so there
+	// is no import result to share or to wait for.
+	String importer = cf->get_value("remap", "importer", String());
+	if (importer == "keep" || importer == "skip") return false;
+	// Needs Blender (and gives different results per Blender version).
+	if (ext == "blend") return true;
+	// FBX goes through the external FBX2glTF tool only when chosen per file.
 	return int64_t(cf->get_value("params", "fbx/importer", 0)) == 1;
 }
 
@@ -199,8 +359,8 @@ std::vector<String> AssetSync::import_outputs(const String &source) {
 	std::vector<String> out;
 	Ref<ConfigFile> cf;
 	cf.instantiate();
-	if (cf->load(source + String(".import")) != OK) return out;
-	Variant dest = cf->get_value("deps", "dest_files", Variant());
+	if (cf->load(source + String(".import")) != OK || !cf->has_section_key("deps", "dest_files")) return out;
+	Variant dest = cf->get_value("deps", "dest_files", Array());
 	if (dest.get_type() != Variant::PACKED_STRING_ARRAY && dest.get_type() != Variant::ARRAY) return out;
 	Array files = dest;
 	for (int64_t i = 0; i < files.size(); i++) {
@@ -217,7 +377,10 @@ std::vector<String> AssetSync::import_outputs(const String &source) {
 
 bool AssetSync::is_importable(const String &path) const {
 	if (is_sidecar(path) || is_imported_output(path) || is_document_path(path)) return false;
-	if (FileAccess::file_exists(path + String(".import"))) return true;
+	if (FileAccess::file_exists(path + String(".import"))) {
+		String importer = importer_of(path);
+		return importer != "keep" && importer != "skip";
+	}
 	String ext = path.get_extension().to_lower();
 	if (!builtin_importable(ext) && !import_exts_.count(ext)) return false;
 	// The editor never imports anything in a folder with a .gdignore.
@@ -230,6 +393,26 @@ bool AssetSync::is_importable(const String &path) const {
 
 std::vector<String> AssetSync::project_dependencies(const String &path) const {
 	std::vector<String> out;
+	if (path == "res://project.godot") {
+		// The main scene, the icon and the autoload scripts go into the log
+		// first, so a teammate's editor never points at a file it lacks.
+		Ref<ConfigFile> cf;
+		cf.instantiate();
+		if (cf->load(path) != OK) return out;
+		PackedStringArray sections = cf->get_sections();
+		for (int64_t i = 0; i < sections.size(); i++) {
+			PackedStringArray keys = cf->get_section_keys(sections[i]);
+			for (int64_t k = 0; k < keys.size() && int64_t(out.size()) < kMaxDependencies; k++) {
+				Variant v = cf->get_value(sections[i], keys[k]);
+				if (v.get_type() != Variant::STRING) continue;
+				String dep = String(v).trim_prefix("*");
+				if (dep.begins_with("uid://")) dep = ResourceUID::uid_to_path(dep);
+				if (!dep.begins_with("res://") || dep == path || excluded(dep) || !FileAccess::file_exists(dep)) continue;
+				if (std::find(out.begin(), out.end(), dep) == out.end()) out.push_back(dep);
+			}
+		}
+		return out;
+	}
 	bool imported = FileAccess::file_exists(path + String(".import"));
 	if (!is_document_path(path) && !imported) return out;
 	ResourceLoader *loader = ResourceLoader::get_singleton();
@@ -325,6 +508,7 @@ void AssetSync::load() {
 		de.size = int64_t(double(e[1]));
 		de.mtime = int64_t(double(e[2]));
 		de.base = std_of(e[3]);
+		de.seen = e.size() < 5 || bool(e[4]);
 		disk_[String(keys[i])] = de;
 	}
 	Dictionary held = d.get("held", Dictionary());
@@ -372,6 +556,7 @@ void AssetSync::flush_if_dirty() {
 		e.push_back(kv.second.size);
 		e.push_back(kv.second.mtime);
 		e.push_back(str_of(kv.second.base));
+		e.push_back(kv.second.seen);
 		disk[kv.first] = e;
 	}
 	Dictionary applied;
@@ -446,7 +631,7 @@ void AssetSync::set_caught_up() {
 	std::set<String> deferred;
 	deferred.swap(deferred_);
 	for (const String &path : deferred) {
-		if (log_.count(path) || pending_.count(path) || !FileAccess::file_exists(path)) continue;
+		if (log_.count(path) || pending_.count(path) || skipped(path) || !FileAccess::file_exists(path)) continue;
 		DiskEntry d;
 		if (!hash_now(path, d)) continue;
 		disk_[path] = d;
@@ -461,9 +646,9 @@ void AssetSync::set_caught_up() {
 // Any file left in this folder or below it (a moved file, a new one)?
 static bool has_any_file(const String &dir, int depth = 0) {
 	if (!DirAccess::dir_exists_absolute(dir)) return false;
-	if (!DirAccess::get_files_at(dir).is_empty()) return true;
+	if (!AssetSync::files_in(dir).is_empty()) return true;
 	if (depth > 16) return true;
-	PackedStringArray dirs = DirAccess::get_directories_at(dir);
+	PackedStringArray dirs = AssetSync::dirs_in(dir);
 	for (int64_t i = 0; i < dirs.size(); i++) {
 		if (has_any_file(dir.path_join(dirs[i]), depth + 1)) return true;
 	}
@@ -512,9 +697,11 @@ void AssetSync::queue_offline_changes() {
 		const String &path = kv.first;
 		DiskEntry &d = kv.second;
 		auto l = log_.find(path);
-		if (l == log_.end() || d.base.empty() || pending_.count(path) || excluded(path) || held_code_.count(path) || unwritten_.count(path)) continue;
+		if (l == log_.end() || d.base.empty() || pending_.count(path) || skipped(path) || held_code_.count(path) || unwritten_.count(path)) continue;
 		if (!FileAccess::file_exists(path)) {
-			if (!protected_from_delete(path)) missing.emplace_back(path, l->second.hash);
+			// Never seen here after it was written: it did not really arrive,
+			// and the scan fetches it again.
+			if (!protected_from_delete(path) && d.seen) missing.emplace_back(path, l->second.hash);
 			continue;
 		}
 		if (int64_t(FileAccess::get_modified_time(path)) == d.mtime && int64_t(FileAccess::get_size(path)) == d.size) continue;
@@ -598,9 +785,11 @@ void AssetSync::process(double now) {
 	if (caught_up_) {
 		if (!scan_running_ && now >= next_scan_) {
 			scan_running_ = true;
+			scan_started_ = now;
 			scan_dirs_.clear();
 			scan_dirs_.push_back("res://");
 			scan_seen_.clear();
+			ignore_dirs_.clear(); // .gitignore files are looked at again each pass
 		}
 		if (scan_running_) scan_step(now);
 		// Files that were waiting for the editor to import them.
@@ -617,24 +806,28 @@ void AssetSync::process(double now) {
 }
 
 void AssetSync::scan_step(double now) {
-	EditorFileSystem *fs = efs();
-	int budget = kDirsPerStep;
-	while (!scan_dirs_.empty() && budget-- > 0) {
+	Time *time = Time::get_singleton();
+	uint64_t start = time->get_ticks_usec();
+	double unix_now = time->get_unix_time_from_system();
+	while (!scan_dirs_.empty() && (time->get_ticks_usec() - start) < uint64_t(kScanBudgetUsec)) {
 		String dir = scan_dirs_.back();
 		scan_dirs_.pop_back();
-		PackedStringArray dirs = DirAccess::get_directories_at(dir);
+		PackedStringArray dirs = dirs_in(dir);
 		for (int64_t i = 0; i < dirs.size(); i++) {
-			if (dirs[i].begins_with(".")) continue;
+			if (is_machine_folder(dirs[i])) continue;
 			String sub = dir.path_join(dirs[i]);
-			if (sub == "res://addons/yhde") continue;
+			if (sub.to_lower() == "res://addons/yhde") continue;
+			// Left out by .gitignore (build output, exports): never walked.
+			if (ignored_one(sub.substr(6), true)) continue;
 			// Folders with a .gdignore are skipped by the editor; they still
 			// belong to the project and are shared.
 			scan_dirs_.push_back(sub);
 		}
-		PackedStringArray files = DirAccess::get_files_at(dir);
+		PackedStringArray files = files_in(dir);
 		for (int64_t i = 0; i < files.size(); i++) {
 			String path = dir.path_join(files[i]);
 			if (path.ends_with(".import")) import_exts_.insert(key_of(path).get_extension().to_lower());
+			if (ignored(path)) continue;
 			String why = exclusion_reason(path);
 			if (!why.is_empty()) {
 				// A name the server would refuse: say so once, instead of the
@@ -645,16 +838,21 @@ void AssetSync::scan_step(double now) {
 				continue;
 			}
 			scan_seen_.insert(path);
-			observe(path, int64_t(FileAccess::get_size(path)), int64_t(FileAccess::get_modified_time(path)), now);
+			int64_t mtime = int64_t(FileAccess::get_modified_time(path));
+			auto known = disk_.find(path);
+			if (known != disk_.end() && !known->second.seen && unix_now - double(mtime) >= kSeenAfter) {
+				known->second.seen = true;
+				dirty_ = true;
+			}
+			observe(path, int64_t(FileAccess::get_size(path)), mtime, now, unix_now);
 		}
 	}
-	(void)fs;
 	if (scan_dirs_.empty()) finish_pass(now);
 }
 
 void AssetSync::finish_pass(double now) {
 	scan_running_ = false;
-	next_scan_ = now + kScanInterval;
+	next_scan_ = now + std::clamp((now - scan_started_) * kScanPauseFactor, kScanInterval, kScanIntervalMax);
 	// Known files that are gone. Only a file this editor had with the log's
 	// bytes, or made itself, can be deleted from here (assets.md): one it
 	// never managed to write is not on this computer yet, not deleted.
@@ -672,7 +870,7 @@ void AssetSync::finish_pass(double now) {
 		if (scan_seen_.count(kv.first) || FileAccess::file_exists(kv.first)) continue;
 		gone.push_back(kv.first);
 		auto p = pending_.find(kv.first);
-		bool proof = !kv.second.base.empty() || (p != pending_.end() && !p->second.hash.empty());
+		bool proof = (!kv.second.base.empty() && kv.second.seen) || (p != pending_.end() && !p->second.hash.empty());
 		if (proof && deletable(kv.first)) deletions.push_back(kv.first);
 	}
 	// The log has them but this computer does not, and never had them as far
@@ -680,10 +878,13 @@ void AssetSync::finish_pass(double now) {
 	std::vector<String> missing;
 	for (const auto &kv : log_) {
 		const String &path = kv.first;
-		if (scan_seen_.count(path) || excluded(path) || is_imported_output(path) || held_code_.count(path) || unwritten_.count(path)) continue;
+		if (scan_seen_.count(path) || is_imported_output(path) || held_code_.count(path) || unwritten_.count(path) || skipped(path)) continue;
 		if (incoming_.count(key_of(path)) || pending_.count(path) || restoring_.count(path) || held_deletes_.count(path)) continue;
 		if (std::find(deletions.begin(), deletions.end(), path) != deletions.end()) continue;
 		if (is_sidecar(path) && !log_.count(key_of(path))) continue;
+		// Written without its file, the editor removes it again as an orphan:
+		// it comes back with its file, not on its own over and over.
+		if (is_sidecar(path) && !FileAccess::file_exists(key_of(path))) continue;
 		if (!FileAccess::file_exists(path)) missing.push_back(path);
 	}
 	// Deletions the log would see. A whole folder vanishing at once is more
@@ -766,6 +967,7 @@ void AssetSync::process_restores() {
 			DiskEntry w;
 			hash_now(path, w);
 			w.base = hash;
+			w.seen = false;
 			disk_[path] = w;
 			touched_.push_back(path);
 			wrote = true;
@@ -780,9 +982,8 @@ void AssetSync::process_restores() {
 	}
 }
 
-void AssetSync::observe(const String &path, int64_t size, int64_t mtime, double now) {
+void AssetSync::observe(const String &path, int64_t size, int64_t mtime, double now, double unix_now) {
 	auto d = disk_.find(path);
-	double unix_now = Time::get_singleton()->get_unix_time_from_system();
 	bool hot = double(mtime) >= unix_now - kHotSeconds;
 	if (d != disk_.end() && d->second.size == size && d->second.mtime == mtime && !hot) {
 		if (waiting_.count(path) || !log_.count(path)) evaluate(path, now, false);
@@ -823,6 +1024,7 @@ void AssetSync::on_result(AssetResult &r, double now) {
 		if (int64_t(FileAccess::get_modified_time(path)) != mtime) return;
 		DiskEntry &d = disk_[path];
 		if (d.hash != r.hash) d.base.clear();
+		if (d.hash != r.hash) by_hash_dirty_ = true;
 		d.hash = r.hash;
 		d.size = r.size;
 		d.mtime = mtime;
@@ -912,6 +1114,7 @@ void AssetSync::on_result(AssetResult &r, double now) {
 				progress_ = true;
 			} else {
 				retry_at_[r.hash] = now + kRetryDelay;
+				if (debug_) UtilityFunctions::print("[yhde] download of ", str_of(r.hash).left(8), " failed: ", str_of(r.error));
 				if (!r.transient && hooks_.notice) hooks_.notice(String("Download failed: ") + str_of(r.error), 1);
 			}
 			break;
@@ -925,7 +1128,7 @@ void AssetSync::on_result(AssetResult &r, double now) {
 
 void AssetSync::evaluate(const String &path, double now, bool urgent, int depth, Proof proof) {
 	if (!caught_up_ && !urgent) return;
-	if (excluded(path)) return;
+	if (skipped(path)) return;
 	// Held code is not written: what is on disk is not this person's edit.
 	if (held_code_.count(path)) return;
 	// Neither is a file the log's version could not be written over: sending
@@ -957,7 +1160,7 @@ void AssetSync::evaluate(const String &path, double now, bool urgent, int depth,
 			return;
 		}
 		if (proof == Proof::Derive) {
-			bool had = d != disk_.end() && !d->second.base.empty();
+			bool had = d != disk_.end() && !d->second.base.empty() && d->second.seen;
 			bool made = p != pending_.end() && !p->second.hash.empty();
 			proof = had || made ? Proof::Yes : Proof::No;
 		}
@@ -1050,11 +1253,30 @@ void AssetSync::evaluate(const String &path, double now, bool urgent, int depth,
 		payload["o"] = str_of(l->second.hash);
 	}
 	bool update = l != log_.end() || (p != pending_.end() && !p->second.hash.empty());
+	// Something on this computer (an import, a tool script, another program)
+	// rewrites each version a teammate sends: sending that back each time
+	// would bounce the file between editors without end.
+	auto paused = paused_.find(path);
+	if (paused != paused_.end()) {
+		if (now < paused->second) return;
+		paused_.erase(paused);
+	}
+	auto got = received_at_.find(path);
+	if (update && got != received_at_.end() && now - got->second < kEchoWindow && too_often(echoes_[path], now, 60.0, kEchoesPerMinute)) {
+		paused_[path] = now + kEchoPause;
+		echoes_.erase(path);
+		if (hooks_.notice) {
+			hooks_.notice(path.trim_prefix("res://") +
+							String(" changes again every time a teammate's version arrives, so YHDE stopped sending it for two minutes. Something on this computer rewrites it (an import, a tool script or another program)."),
+					1);
+		}
+		return;
+	}
 	emit(update ? "UpdateAsset" : "RegisterAsset", path, payload, de.hash);
 }
 
 void AssetSync::evaluate_companion(const String &path, double now, int depth) {
-	if (depth > 8 || excluded(path) || !FileAccess::file_exists(path)) return;
+	if (depth > 8 || skipped(path) || !FileAccess::file_exists(path)) return;
 	// It must be decided now (it goes into the log before the file that needs
 	// it), so a background hash of it is replaced by one done here.
 	if (hashing_.count(path)) {
@@ -1085,10 +1307,7 @@ bool AssetSync::needs_import_wait(const String &path, double now) {
 		waiting_[path] = now;
 		// A file written by another program (a Blender export, a git pull)
 		// while the editor was in the background: ask the editor to look.
-		if (!has_import && fs && !busy && !efs_scan_requested_) {
-			efs_scan_requested_ = true;
-			fs->scan();
-		}
+		if (!has_import && fs && !busy && !efs_scan_requested_) efs_scan_requested_ = request_editor_scan();
 		return true;
 	}
 	if (!has_import && !busy && now - w->second >= kImportWaitMax) return false; // never imported: share as is
@@ -1191,7 +1410,7 @@ void AssetSync::on_rejected(const Dictionary &payload, const Uuid &client_op_ref
 // Documents
 
 void AssetSync::ensure_registered(const String &path) {
-	if (!active_ || excluded(path)) return;
+	if (!active_ || skipped(path)) return;
 	if (log_.count(path) || pending_.count(path)) return;
 	if (!caught_up_) {
 		deferred_.insert(path);
@@ -1224,7 +1443,7 @@ bool AssetSync::text_exact(const String &path, int64_t *seq) const {
 bool AssetSync::reference_waits(const String &reference, Uuid *pending_ref) {
 	if (!active_) return false;
 	String path = reference.get_slice("::", 0);
-	if (excluded(path) || is_imported_output(path)) return false;
+	if (is_imported_output(path) || skipped(path)) return false;
 	auto p = pending_.find(path);
 	if (p != pending_.end()) {
 		if (p->second.hash.empty()) return false; // being deleted: the reference is broken anyway
@@ -1279,7 +1498,7 @@ void AssetSync::absorb(const String &path) {
 }
 
 void AssetSync::editor_saved(const String &path) {
-	if (!active_ || excluded(path)) return;
+	if (!active_ || skipped(path)) return;
 	if (hooks_.is_document && hooks_.is_document(path) && log_.count(path)) {
 		absorb(path);
 		return;
@@ -1325,12 +1544,28 @@ void AssetSync::note_committed(const RemoteOp &op) {
 	dirty_ = true;
 }
 
+const std::vector<String> *AssetSync::paths_with(const std::string &hash) {
+	// Asked for every file operation waiting to be applied, every frame:
+	// going through all files on disk each time froze big projects.
+	if (by_hash_dirty_ || by_hash_at_ != now_) {
+		by_hash_.clear();
+		for (const auto &kv : disk_) by_hash_[kv.second.hash].push_back(kv.first);
+		by_hash_at_ = now_;
+		by_hash_dirty_ = false;
+	}
+	auto it = by_hash_.find(hash);
+	return it != by_hash_.end() ? &it->second : nullptr;
+}
+
 bool AssetSync::local_copy(const std::string &hash, String &from) {
-	for (const auto &kv : disk_) {
-		if (kv.second.hash != hash) continue;
-		if (!FileAccess::file_exists(kv.first)) continue;
-		if (int64_t(FileAccess::get_modified_time(kv.first)) != kv.second.mtime) continue;
-		from = kv.first;
+	const std::vector<String> *paths = paths_with(hash);
+	if (!paths) return false;
+	for (const String &path : *paths) {
+		auto d = disk_.find(path);
+		if (d == disk_.end() || d->second.hash != hash) continue;
+		if (!FileAccess::file_exists(path)) continue;
+		if (int64_t(FileAccess::get_modified_time(path)) != d->second.mtime) continue;
+		from = path;
 		return true;
 	}
 	return false;
@@ -1347,24 +1582,30 @@ bool AssetSync::ready(const RemoteOp &op) {
 		if (debug_) UtilityFunctions::print("[yhde] hold #", op.seq, " ", String(op.payload.get("s", String())), ": ", reason);
 		return false;
 	};
-	if (fs && (fs->is_scanning() || fs->is_importing())) {
-		retry_when_idle_ = true;
-		return why(fs->is_scanning() ? "editor scanning" : "editor importing");
-	}
 	String path = op.payload.get("s", String());
 	std::string hash = std_of(op.payload.get("h", String()));
 	if (pending_.count(path)) return true; // ours wins: nothing to write
-	if (excluded(path)) return true;
+	if (skipped(path)) return true;
+	if (fs && (fs->is_scanning() || fs->is_importing())) {
+		// Getting ready meanwhile: its folder is made, so the editor's scan
+		// finds all new folders at once, and its bytes are on their way.
+		if (!is_imported_output(path)) {
+			String dir = path.get_base_dir();
+			if (dir != "res://" && !DirAccess::dir_exists_absolute(dir)) DirAccess::make_dir_recursive_absolute(dir);
+		}
+		if (!hash.empty() && op.type != "MoveAsset" && !have_bytes(hash)) fetch(hash, int64_t(double(op.payload.get("n", 0.0))));
+		retry_when_idle_ = true;
+		return why(fs->is_scanning() ? "editor scanning" : "editor importing");
+	}
 	// The editor only takes in files of folders it has scanned (update_file
 	// and reimport ignore the rest): make a new folder and let it look first.
 	if (fs && !is_imported_output(path)) {
 		String dir = path.get_base_dir();
-		if (dir != "res://" && fs->get_filesystem_path(dir) == nullptr) {
+		if (dir != "res://" && fs->get_filesystem_path(dir) == nullptr && editor_indexes(dir)) {
 			DirAccess::make_dir_recursive_absolute(dir);
-			if (!efs_scan_requested_) {
-				efs_scan_requested_ = true;
-				fs->scan();
-			}
+			// Asked again until the editor knows the folder: a request made
+			// while another wait was pending used to leave it waiting forever.
+			request_editor_scan();
 			// A small project's scan can start and finish between two frames:
 			// retry on the next idle frame instead of waiting to see it end.
 			retry_when_idle_ = true;
@@ -1436,8 +1677,8 @@ void AssetSync::remove_file(const String &path, bool keep_backup) {
 	if (OS::get_singleton()->move_to_trash(global(path)) != OK) DirAccess::remove_absolute(path);
 	// Drop folders the removal emptied.
 	String dir = path.get_base_dir();
-	while (dir != "res://" && dir.begins_with("res://") && DirAccess::get_files_at(dir).is_empty() &&
-			DirAccess::get_directories_at(dir).is_empty()) {
+	while (dir != "res://" && dir.begins_with("res://") && files_in(dir).is_empty() &&
+			dirs_in(dir).is_empty()) {
 		if (DirAccess::remove_absolute(dir) != OK) break;
 		dir = dir.get_base_dir();
 	}
@@ -1478,6 +1719,7 @@ String AssetSync::write_blob(const String &path, const std::string &hash, int64_
 	}
 	if (had) DirAccess::remove_absolute(old);
 	if (from_incoming) used_incoming_.insert(hash);
+	by_hash_dirty_ = true;
 #ifdef YHDE_DIAGNOSTICS
 	if (stop_after_writes_ > 0 && --stop_after_writes_ == 0) std::_Exit(3);
 #endif
@@ -1541,6 +1783,7 @@ void AssetSync::retry_unwritten(bool all) {
 		DiskEntry w;
 		hash_now(path, w);
 		w.base = u.hash;
+		w.seen = false;
 		disk_[path] = w;
 		touched_.push_back(path);
 		if (is_document_path(path)) replaced_.emplace_back(path, u.seq);
@@ -1613,7 +1856,7 @@ void AssetSync::apply(const RemoteOp &op) {
 		if (op.type == "DeleteAsset" && !FileAccess::file_exists(path)) disk_.erase(path);
 		return;
 	}
-	if (excluded(path)) return;
+	if (skipped(path)) return;
 	if (pending_.count(path)) return; // our own change to it commits after this one
 	// Belt and braces (the server refuses these too): never let the log remove
 	// the add-on or project.godot from this machine.
@@ -1725,9 +1968,11 @@ void AssetSync::apply(const RemoteOp &op) {
 				DiskEntry w;
 				hash_now(path, w);
 				w.base = hash;
+				w.seen = false;
 				disk_[path] = w;
 			}
 			touched_.push_back(path);
+			received_at_[path] = now_;
 			if (is_document_path(path)) replaced_.emplace_back(path, op.seq);
 		}
 		if (op.type == "MoveAsset") {
@@ -1762,15 +2007,38 @@ void AssetSync::apply_project_settings(const String &incoming) {
 	Dictionary after;
 	read("res://project.godot", before);
 	if (!read(incoming, after)) return;
+	// Settings that only fit the computer they were made on. Which add-ons
+	// are enabled is up to each editor, and an editor without Blender (or
+	// FBX2glTF) offers to turn that import off: taken over, it would stop
+	// .blend import for the whole team.
+	auto per_machine = [](const String &name) {
+		return name.begins_with("editor_plugins/") || name.begins_with("filesystem/import/blender/enabled") ||
+				name.begins_with("filesystem/import/fbx2gltf/enabled");
+	};
+	// Settings the editor reads only when it starts.
+	std::set<String> restart;
+	TypedArray<Dictionary> props = ps->get_property_list();
+	for (int64_t i = 0; i < props.size(); i++) {
+		Dictionary prop = props[i];
+		if (int64_t(prop.get("usage", 0)) & PROPERTY_USAGE_RESTART_IF_CHANGED) restart.insert(String(prop.get("name", String())));
+	}
+	PackedStringArray needs_restart;
+	auto note_restart = [&](const String &name) {
+		String base = name.get_slice(".", 0); // feature overrides: rendering/.../driver.windows
+		bool known = name.begins_with("autoload/") || name.begins_with("xr/") || name.begins_with("rendering/renderer/") ||
+				name.begins_with("rendering/rendering_device/") || name == "physics/3d/physics_engine" || name == "physics/2d/physics_engine";
+		if ((known || restart.count(name) || restart.count(base)) && needs_restart.size() < 4) needs_restart.push_back(base);
+	};
 	Array keys = after.keys();
 	PackedStringArray autoloads;
 	for (int64_t i = 0; i < keys.size(); i++) {
 		String name = keys[i];
-		if (name.begins_with("editor_plugins/")) continue; // which add-ons are enabled is up to each editor
+		if (per_machine(name)) continue;
 		Variant v = after[keys[i]];
 		if (!before.has(name) || before[name] != v) {
 			ps->set_setting(name, v);
 			if (name.begins_with("autoload/")) autoloads.push_back(name.trim_prefix("autoload/"));
+			if (!before.has(name) || String(before[name]) != String(v)) note_restart(name);
 		}
 	}
 	// An autoload is not held (project.godot is applied as it comes, see
@@ -1783,7 +2051,8 @@ void AssetSync::apply_project_settings(const String &incoming) {
 	keys = before.keys();
 	for (int64_t i = 0; i < keys.size(); i++) {
 		String name = keys[i];
-		if (after.has(name) || name.begins_with("editor_plugins/")) continue;
+		if (after.has(name) || per_machine(name)) continue;
+		note_restart(name);
 		if (ps->property_can_revert(name)) {
 			ps->set_setting(name, ps->property_get_revert(name));
 		} else {
@@ -1791,6 +2060,11 @@ void AssetSync::apply_project_settings(const String &incoming) {
 		}
 	}
 	ps->save();
+	if (!needs_restart.is_empty() && hooks_.notice) {
+		hooks_.notice(String("A teammate changed project settings that take effect when the editor starts again (") + String(", ").join(needs_restart) +
+						"). Save your work and restart the editor (Project > Reload Current Project).",
+				1);
+	}
 }
 
 void AssetSync::finish_batch() {
@@ -1804,15 +2078,24 @@ void AssetSync::finish_batch() {
 	}
 	EditorFileSystem *fs = efs();
 	std::set<String> sources;
+	// Which source each shared import result belongs to, read once per batch.
+	std::map<String, String> output_source;
+	bool outputs_read = false;
 	for (const String &p : touched_) {
 		if (p == "res://project.godot") continue;
 		if (is_imported_output(p)) {
 			// A shared import result arrived: finish its source with it.
-			for (const auto &kv : log_) {
-				if (!kv.first.ends_with(".import") || !shares_import(key_of(kv.first))) continue;
-				std::vector<String> outs = import_outputs(key_of(kv.first));
-				if (std::find(outs.begin(), outs.end(), p) != outs.end()) sources.insert(key_of(kv.first));
+			if (!outputs_read) {
+				outputs_read = true;
+				for (const auto &kv : log_) {
+					if (!kv.first.ends_with(".import")) continue;
+					String ext = key_of(kv.first).get_extension().to_lower();
+					if ((ext != "blend" && ext != "fbx") || !shares_import(key_of(kv.first))) continue;
+					for (const String &out : import_outputs(key_of(kv.first))) output_source[out] = key_of(kv.first);
+				}
 			}
+			auto src = output_source.find(p);
+			if (src != output_source.end()) sources.insert(src->second);
 			continue;
 		}
 		sources.insert(key_of(p));
@@ -1824,6 +2107,9 @@ void AssetSync::finish_batch() {
 			if (s.begins_with("res://.")) continue;
 			fs->update_file(s);
 			if (!FileAccess::file_exists(s) || !FileAccess::file_exists(s + String(".import"))) continue;
+			// Kept as a plain file or skipped: there is nothing to import.
+			String importer = importer_of(s);
+			if (importer == "keep" || importer == "skip") continue;
 			// The import result came with it (a .blend imported by a teammate
 			// with Blender): use it as is, exactly like theirs.
 			if (shares_import(s)) {
@@ -1842,6 +2128,23 @@ void AssetSync::finish_batch() {
 				// Its import result is still on the way: importing now would
 				// need Blender; the result's arrival finishes it (below).
 				if (coming) continue;
+			}
+			// Only imports of the same bytes count: new versions of a texture
+			// someone keeps painting are imported every time.
+			Burst &b = reimports_[s];
+			auto bytes = disk_.find(s);
+			std::string hash = bytes != disk_.end() ? bytes->second.hash : std::string();
+			if (reimported_hash_[s] != hash) {
+				reimported_hash_[s] = hash;
+				b = Burst();
+			}
+			if (too_often(b, now_, 60.0, kReimportsPerMinute)) {
+				if (b.count == kReimportsPerMinute + 1 && hooks_.notice) {
+					hooks_.notice(s.trim_prefix("res://") +
+									String(" was imported again and again, so YHDE stopped asking the editor to import it for a minute. Check its import settings (and that Blender is set up, for a .blend)."),
+							1);
+				}
+				continue;
 			}
 			reimport.push_back(s);
 		}
@@ -2007,10 +2310,14 @@ bool AssetSync::needs_approval(const String &path, const std::string &hash) {
 	// The same bytes are already code in this project (a move, a copy, an
 	// update that was undone): nothing new runs. A copy that is harmless
 	// where it is (a .txt) does not count, or renaming it would slip through.
-	for (const auto &kv : disk_) {
-		if (kv.second.hash != hash || held_code_.count(kv.first) || !FileAccess::file_exists(kv.first)) continue;
-		if (int64_t(FileAccess::get_modified_time(kv.first)) != kv.second.mtime) continue;
-		if (is_native_or_build_file(kv.first) || may_run_in_editor(kv.first, kv.first)) return false;
+	if (const std::vector<String> *same = paths_with(hash)) {
+		std::vector<String> copies = *same;
+		for (const String &other : copies) {
+			auto d = disk_.find(other);
+			if (d == disk_.end() || d->second.hash != hash || held_code_.count(other) || !FileAccess::file_exists(other)) continue;
+			if (int64_t(FileAccess::get_modified_time(other)) != d->second.mtime) continue;
+			if (is_native_or_build_file(other) || may_run_in_editor(other, other)) return false;
+		}
 	}
 	if (native) return true;
 	// Every other file is looked at: what decides is its content (a resource
@@ -2074,6 +2381,7 @@ void AssetSync::release_accepted_code() {
 			DiskEntry sw;
 			hash_now(sc, sw);
 			sw.base = sl.hash;
+			sw.seen = false;
 			disk_[sc] = sw;
 			touched_.push_back(sc);
 		}
@@ -2089,6 +2397,7 @@ void AssetSync::release_accepted_code() {
 		DiskEntry w;
 		hash_now(path, w);
 		w.base = h.hash;
+		w.seen = false;
 		disk_[path] = w;
 		touched_.push_back(path);
 		if (is_document_path(path)) replaced_.emplace_back(path, h.seq);

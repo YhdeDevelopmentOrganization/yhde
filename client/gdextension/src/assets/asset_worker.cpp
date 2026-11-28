@@ -23,6 +23,10 @@ namespace {
 
 constexpr int64_t kChunkBytes = 4 * 1024 * 1024;
 constexpr double kStallSeconds = 30.0;
+// A kept-alive connection unused for this long is opened again before the
+// next request: servers and proxies close idle ones, and a request sent on a
+// connection closed under it only failed after kStallSeconds, again and again.
+constexpr double kIdleReconnect = 20.0;
 constexpr size_t kHashBlock = 1 << 20;
 
 double seconds() {
@@ -70,6 +74,35 @@ public:
 
 	Response request(HTTPClient::Method method, const std::string &path, const std::vector<std::string> &extra,
 			const PackedByteArray &body, const Sink &sink = nullptr) {
+		bool reused = client_->get_status() == HTTPClient::STATUS_CONNECTED;
+		if (reused && seconds() - last_used_ > kIdleReconnect) {
+			client_->close();
+			reused = false;
+		}
+		bool got_body = false;
+		Sink counted;
+		if (sink) {
+			counted = [&](int code, const uint8_t *data, int64_t size) {
+				got_body = true;
+				return sink(code, data, size);
+			};
+		}
+		Response r = send(method, path, extra, body, counted);
+		// The server closed the kept-alive connection just before: once more
+		// on a new one (nothing of the answer was taken yet).
+		if (reused && r.code == 0 && !got_body && !stop_) {
+			client_->close();
+			r = send(method, path, extra, body, counted);
+		}
+		last_used_ = seconds();
+		return r;
+	}
+
+	void close() { client_->close(); }
+
+private:
+	Response send(HTTPClient::Method method, const std::string &path, const std::vector<std::string> &extra,
+			const PackedByteArray &body, const Sink &sink) {
 		Response r;
 		if (!connect(r)) return r;
 		PackedStringArray headers;
@@ -105,9 +138,6 @@ public:
 		return r;
 	}
 
-	void close() { client_->close(); }
-
-private:
 	Response &fail(Response &r, const char *what) {
 		r.error = what;
 		r.transient = true;
@@ -169,6 +199,7 @@ private:
 	}
 
 	Ref<HTTPClient> client_;
+	double last_used_ = 0.0;
 	std::string authorization_;
 	std::string project_;
 	const std::atomic<bool> &stop_;
@@ -268,7 +299,7 @@ void AssetWorker::start(const std::string &server_url, const std::string &author
 	stop_ = false;
 	running_ = true;
 	hash_thread_ = std::thread(&AssetWorker::hash_loop, this);
-	transfer_thread_ = std::thread(&AssetWorker::transfer_loop, this);
+	for (int i = 0; i < kTransferThreads; i++) transfer_threads_.emplace_back(&AssetWorker::transfer_loop, this);
 }
 
 void AssetWorker::stop() {
@@ -280,7 +311,10 @@ void AssetWorker::stop() {
 	hash_cv_.notify_all();
 	transfer_cv_.notify_all();
 	if (hash_thread_.joinable()) hash_thread_.join();
-	if (transfer_thread_.joinable()) transfer_thread_.join();
+	for (std::thread &t : transfer_threads_) {
+		if (t.joinable()) t.join();
+	}
+	transfer_threads_.clear();
 	std::lock_guard<std::mutex> lock(mutex_);
 	hash_jobs_.clear();
 	transfer_jobs_.clear();

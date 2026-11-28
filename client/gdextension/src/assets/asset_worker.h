@@ -13,8 +13,10 @@
 namespace yhde {
 
 // Work that must not stall the editor: hashing files and moving bytes to and
-// from the server's blob store (assets.md). Two threads: one hashes,
-// one transfers, so a large upload never delays noticing the next change.
+// from the server's blob store (assets.md). One thread hashes and a few
+// transfer side by side, so a large upload never delays noticing the next
+// change, and joining a project with thousands of small files is not one
+// round trip after another.
 // Nothing here touches the scene tree or the project's resources.
 struct AssetJob {
 	enum class Kind {
@@ -82,7 +84,8 @@ private:
 	std::atomic<bool> running_{ false };
 	std::atomic<bool> stop_{ false };
 	std::thread hash_thread_;
-	std::thread transfer_thread_;
+	static constexpr int kTransferThreads = 4;
+	std::vector<std::thread> transfer_threads_;
 
 	mutable std::mutex mutex_;
 	std::condition_variable hash_cv_;

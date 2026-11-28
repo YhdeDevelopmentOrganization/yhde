@@ -34,6 +34,7 @@ add_library(yhde SHARED
     src/core/crash_log.cpp
     src/assets/asset_worker.cpp
     src/assets/asset_sync.cpp
+    src/assets/ignore_rules.cpp
     src/text/text_operation.cpp
     src/text/text_sync.cpp
     src/networking/protocol.cpp

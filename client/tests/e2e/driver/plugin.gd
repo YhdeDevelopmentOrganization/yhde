@@ -123,64 +123,19 @@ func _run() -> void:
 	mark("live")
 	await wait_marker(other, "live")
 
-	# Phase 1: A edits everything; B only watches.
-	if role == "a":
-		await phase1_edits()
-		await settle()
-		mark("phase1", str(session.get_status().seq))
-	else:
+	# YHDE_E2E_FROM=7 starts at phase 7 (a quicker run while working on one part).
+	var from := maxi(1, int(OS.get_environment("YHDE_E2E_FROM")))
+	if from > 1:
 		await open_scene("res://main2d.tscn")
-		var a_seq := int(await wait_marker("a", "phase1", 1800))
-		await until(func() -> bool: return session.get_status().seq >= a_seq, 300, "catch up with A")
-		await settle()
-		var authored: int = session.get_status().authored
-		if authored != 0:
-			fail("B echoed %d operations while only watching" % authored)
-		check_presence()
-		mark("phase1")
-
-	# Phase 2: B edits (incl. a scene that was closed on B), A watches.
-	if role == "b":
-		await phase2_edits()
-		await settle()
-		mark("phase2", str(session.get_status().seq))
+		mark("ready_from")
+		await wait_marker(other, "ready_from")
+		# YHDE_E2E_IDLE=140: sit idle first, longer than the server keeps an
+		# unused connection open, as after phases 1 to 6.
+		var idle := float(OS.get_environment("YHDE_E2E_IDLE"))
+		if idle > 0.0:
+			await wait(idle)
 	else:
-		await wait_marker("b", "phase1")
-		var b_seq := int(await wait_marker("b", "phase2", 900))
-		await until(func() -> bool: return session.get_status().seq >= b_seq, 300, "catch up with B")
-		await settle()
-		mark("phase2")
-
-	# Phase 3: both edit at the same time.
-	await wait_marker(other, "phase2")
-	mark("ready3")
-	await wait_marker(other, "ready3")
-	await phase3_concurrent()
-	await settle()
-	mark("phase3")
-	await wait_marker(other, "phase3")
-	await settle()
-
-	# Phase 4: undo/redo through the server; A undoes while B interferes.
-	if role == "a":
-		await phase4_undo_a()
-	else:
-		await phase4_undo_b()
-	await settle()
-
-	# Phase 5: scene root changes (A), on a scene closed and then open on B.
-	if role == "a":
-		await phase5_roots_a()
-	else:
-		await phase5_roots_b()
-	await settle()
-
-	# Phase 6: instances follow their scene live (A edits part.tscn).
-	if role == "a":
-		await phase6_instances_a()
-	else:
-		await phase6_instances_b()
-	await settle()
+		await phases_1_to_6()
 
 	# Phase 7: project files (assets.md): A adds, changes, moves, deletes.
 	if role == "a":
@@ -1487,3 +1442,64 @@ func norm_resource_file(res: Resource) -> Dictionary:
 		if p.usage & PROPERTY_USAGE_STORAGE and p.name != "resource_path":
 			props[p.name] = norm(res.get(p.name), null)
 	return props
+
+
+func phases_1_to_6() -> void:
+	# Phase 1: A edits everything; B only watches.
+	if role == "a":
+		await phase1_edits()
+		await settle()
+		mark("phase1", str(session.get_status().seq))
+	else:
+		await open_scene("res://main2d.tscn")
+		var a_seq := int(await wait_marker("a", "phase1", 1800))
+		await until(func() -> bool: return session.get_status().seq >= a_seq, 300, "catch up with A")
+		await settle()
+		var authored: int = session.get_status().authored
+		if authored != 0:
+			fail("B echoed %d operations while only watching" % authored)
+		check_presence()
+		mark("phase1")
+
+	# Phase 2: B edits (incl. a scene that was closed on B), A watches.
+	if role == "b":
+		await phase2_edits()
+		await settle()
+		mark("phase2", str(session.get_status().seq))
+	else:
+		await wait_marker("b", "phase1")
+		var b_seq := int(await wait_marker("b", "phase2", 900))
+		await until(func() -> bool: return session.get_status().seq >= b_seq, 300, "catch up with B")
+		await settle()
+		mark("phase2")
+
+	# Phase 3: both edit at the same time.
+	await wait_marker(other, "phase2")
+	mark("ready3")
+	await wait_marker(other, "ready3")
+	await phase3_concurrent()
+	await settle()
+	mark("phase3")
+	await wait_marker(other, "phase3")
+	await settle()
+
+	# Phase 4: undo/redo through the server; A undoes while B interferes.
+	if role == "a":
+		await phase4_undo_a()
+	else:
+		await phase4_undo_b()
+	await settle()
+
+	# Phase 5: scene root changes (A), on a scene closed and then open on B.
+	if role == "a":
+		await phase5_roots_a()
+	else:
+		await phase5_roots_b()
+	await settle()
+
+	# Phase 6: instances follow their scene live (A edits part.tscn).
+	if role == "a":
+		await phase6_instances_a()
+	else:
+		await phase6_instances_b()
+	await settle()
