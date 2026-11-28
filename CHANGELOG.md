@@ -4,6 +4,79 @@ What changed in each YHDE release. The website's "What's new" page shows the
 same history (`server/admin-ui/src/site/pages/Changelog.tsx`), plus release
 notes published on the admin page.
 
+## v0.7.5 (2026-11-28)
+
+Update the server first: older servers refuse the add-on folders that start
+with a dot (such as OpenXR Vendors' `.bin`), which 0.7.5 shares. Server
+operators: restart the backup container after updating
+(`docker compose restart backup`), so it runs the new backup script.
+
+### Godot add-on
+
+- Add-ons that keep their libraries in a folder starting with a dot arrive
+  complete. OpenXR Vendors keeps every library in `.bin/`, which was never
+  shared, so the plugin failed on teammates' computers with a flood of
+  errors. Hidden files such as `.gitignore`, `.gdignore` and
+  `.editorconfig` are shared too; folders of one computer's own tools
+  (`.godot`, `.git`, `.vscode`, `.idea`, `.gradle` and the like) are not.
+- What your `.gitignore` leaves out stays out: exports, `/android/`, build
+  output. A `.yhdeignore` next to it uses the same rules, to leave out more
+  or bring back (`!`) what Git leaves out. Our 1.6 GB VR test project now
+  sends 95 MB: the rest was its Android build folder and exports.
+- The copies of GDExtension libraries the editor makes on Windows
+  (`~name.dll`) are no longer shared.
+- Changing project settings no longer breaks the project for teammates.
+  Settings that belong to one computer stay as they are: which plugins are
+  enabled, and whether Blender and FBX2glTF import is on (an editor without
+  Blender offers to turn `.blend` import off, which used to turn it off for
+  everyone). Settings that only take effect after a restart (XR, renderer,
+  physics engine, autoloads) tell you to restart. The main scene and the
+  autoload scripts arrive before `project.godot`.
+- A `.blend` set to "Keep File" (the godot-xr-tools hands) is no longer
+  imported over and over, and the "Couldn't find the given section deps"
+  errors are gone.
+- Big scenes full of `@tool` nodes (XR rigs, add-on helpers) no longer make
+  the editor lag while connected: YHDE spends at most a millisecond a frame
+  following them, and its checks of the scene and the project folder slow
+  down on big projects instead of taking over the editor.
+- Joining a big project is faster: four files download at once, downloads
+  continue while the editor imports, new folders are made all at once, and
+  finding a file's bytes no longer goes through every file each time.
+- Files no longer stop arriving after a quiet while. A connection the
+  server had closed was used again and each file sent over it waited half a
+  minute before trying again, so some files never arrived. Now it is opened
+  again first.
+- Files in folders the editor doesn't list (an add-on's `.bin`, a folder
+  with a `.gdignore`) are written right away instead of waiting forever for
+  the editor to see the folder.
+- A file that never really arrived on a teammate's computer can no longer
+  be deleted for everyone from there. It is fetched again instead.
+- Loops are stopped. A file imported again and again with the same bytes, a
+  file that bounces between two editors, and a `.uid` or `.import` file the
+  editor keeps removing are each left alone after a few tries, with a
+  message saying which file and why.
+- GitHub snapshots: the Team tab in the YHDE panel commits the project and
+  pushes it to your repository, with your own commit message, when you click
+  or every 30 minutes or 2 hours. `.gitignore` decides what goes in, your
+  own Git sign-in is used, and teammates' snapshots never conflict.
+- Snapshots credit teammates who changed the project since the last one as
+  GitHub co-authors. You tick who to credit. Only people who signed in with
+  GitHub and turned on "Credit me in this project's snapshots" can be
+  credited, through GitHub's no-reply address, so no real email goes into
+  the history.
+- "Is this the right folder?" no longer counts build folders and exports.
+
+### Server
+
+- Keeps the GitHub username of people who sign in with GitHub, and who
+  allowed credit in which project, for snapshot credit.
+- Accepts project folders that start with a dot, except those of one
+  computer's own tools, and refuses `~` files, the same rules as the
+  add-on.
+- Backups no longer fill the disk: the file backup keeps one copy of each
+  file, and files from deleted projects leave the backup 14 days after the
+  server deletes them.
+
 ## v0.7.4 (2026-11-10)
 
 Update the server first: add-ons older than 0.7.4 can still sign in, but
