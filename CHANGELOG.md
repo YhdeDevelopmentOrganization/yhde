@@ -4,6 +4,15 @@ What changed in each YHDE release. The website's "What's new" page shows the
 same history (`server/admin-ui/src/site/pages/Changelog.tsx`), plus release
 notes published on the admin page.
 
+## v0.7.6 (2026-11-30)
+
+### Godot add-on
+
+- GitHub snapshots push commits that are already made. When everything was
+  committed by hand, or the project was pointed at a new, empty repository,
+  "Snapshot now" said "Nothing changed since the last snapshot" and pushed
+  nothing.
+
 ## v0.7.5 (2026-11-28)
 
 Update the server first: older servers refuse the add-on folders that start
