@@ -49,6 +49,9 @@ off, so a missing sign-in fails with a message instead of waiting.
 5. The local branch moves to the new commit only if it did not change in the
    meantime, then the commit is pushed. When a teammate pushed in between,
    it starts again from step 2 once.
+6. When the files are already committed on the local branch but the remote
+   does not have that commit yet (committed by hand, or a new, empty
+   repository), that commit is pushed as it is instead of a new one.
 
 No hooks run (`commit-tree` runs none). The work happens on a thread, so the
 editor never waits for the network.

@@ -427,25 +427,33 @@ static func _snapshot(job: Dictionary) -> Dictionary:
 			parents = [local_tip]
 		elif not remote_tip.is_empty():
 			parents = [remote_tip]
+		var sha := ""
 		if parents.size() == 1 and _git(dir, ["rev-parse", parents[0] + "^{tree}"])["out"] == tree["out"]:
 			if parents[0] != local_tip:
 				_git(dir, ["update-ref", ref, parents[0]])
 				_follow(dir, ref, on_branch and unstaged)
-			return {"ok": true, "nothing": true}
-		var args := ["commit-tree", tree["out"]]
-		for parent in parents:
-			args.append_array(["-p", parent])
-		args.append_array(["-m", _message_of(job)])
-		var commit := _git(dir, args)
-		if commit["code"] != 0:
-			return {"error": "Git could not commit: " + _short(commit["out"])}
-		var moved := _git(dir, ["update-ref", ref, commit["out"]] + ([local_tip] if not local_tip.is_empty() else []))
-		if moved["code"] != 0:
-			return {"error": "The branch changed while the snapshot was made. Try again."}
-		_follow(dir, ref, on_branch and unstaged)
-		var pushed := _git(dir, ["push", "--quiet", "origin", commit["out"] + ":" + ref])
+				return {"ok": true, "nothing": true}
+			if local_tip == remote_tip:
+				return {"ok": true, "nothing": true}
+			# The files are already committed here, but the repository does not have
+			# that commit yet: push it as it is.
+			sha = local_tip
+		else:
+			var args := ["commit-tree", tree["out"]]
+			for parent in parents:
+				args.append_array(["-p", parent])
+			args.append_array(["-m", _message_of(job)])
+			var commit := _git(dir, args)
+			if commit["code"] != 0:
+				return {"error": "Git could not commit: " + _short(commit["out"])}
+			var moved := _git(dir, ["update-ref", ref, commit["out"]] + ([local_tip] if not local_tip.is_empty() else []))
+			if moved["code"] != 0:
+				return {"error": "The branch changed while the snapshot was made. Try again."}
+			_follow(dir, ref, on_branch and unstaged)
+			sha = commit["out"]
+		var pushed := _git(dir, ["push", "--quiet", "origin", sha + ":" + ref])
 		if pushed["code"] == 0:
-			return {"ok": true, "commit": commit["out"], "credited": _coauthors(job).size()}
+			return {"ok": true, "commit": sha, "credited": _coauthors(job).size()}
 		if attempt == 0 and (pushed["out"].contains("non-fast-forward") or pushed["out"].contains("fetch first") or pushed["out"].contains("rejected")):
 			continue # a teammate pushed in between: build on theirs and try once more
 		if pushed["out"].contains("Authentication") or pushed["out"].contains("could not read Username") or pushed["out"].contains("Permission"):
