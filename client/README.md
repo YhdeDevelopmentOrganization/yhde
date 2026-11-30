@@ -35,8 +35,9 @@ cmake --build build --config Release --target yhde
 
 The library is written straight into `godot/addons/yhde/bin/`
 (`libyhde.<platform>.editor.<arch>`). macOS universal:
-`-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"`. CI builds Linux, Windows and macOS
-whenever the native code changes (`.github/workflows/native-core.yml`).
+`-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"`. CI builds Linux and Windows
+(x86_64 and arm64) and macOS whenever the native code changes
+(`.github/workflows/native-core.yml`).
 
 A local build contains the paths of the machine it was built on. Release
 packages use the CI builds only.
