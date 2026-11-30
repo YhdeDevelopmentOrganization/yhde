@@ -44,6 +44,9 @@ public:
 		std::function<bool(const godot::String &path)> is_document;
 		// A document's file got new bytes: reload it wherever it is open.
 		std::function<void(const godot::String &path, int64_t seq)> replaced;
+		// Held code was accepted and written: scenes opened without it can now
+		// be opened whole.
+		std::function<void(const godot::String &path)> code_arrived;
 		std::function<void(const RemoteOp &op, const godot::String &subject)> activity;
 	};
 
@@ -360,6 +363,7 @@ private:
 
 	// Applied this round, finished in finish_batch().
 	std::vector<godot::String> touched_;
+	std::vector<godot::String> released_; // held code written since the last batch
 	std::vector<std::pair<godot::String, int64_t>> replaced_;
 	std::set<std::string> used_incoming_;
 	int applied_count_ = 0;

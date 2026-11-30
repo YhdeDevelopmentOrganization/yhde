@@ -18,6 +18,7 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/packed_scene.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/resource_uid.hpp>
 #include <godot_cpp/classes/resource_saver.hpp>
 #include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
@@ -1189,6 +1190,40 @@ void SyncEngine::on_file_replaced(const String &path) {
 			resources_.erase(path);
 			resource_doc(path, true, String());
 		}
+	}
+}
+
+String SyncEngine::dependency_path(const String &entry) {
+	PackedStringArray parts = entry.split("::");
+	for (int64_t i = parts.size() - 1; i >= 0; i--) {
+		if (parts[i].begins_with("res://")) return parts[i];
+	}
+	if (!parts.is_empty() && parts[0].begins_with("uid://")) {
+		ResourceUID *uids = ResourceUID::get_singleton();
+		int64_t id = uids->text_to_id(parts[0]);
+		if (id != ResourceUID::INVALID_ID && uids->has_id(id)) return uids->get_id_path(id);
+	}
+	return String();
+}
+
+void SyncEngine::on_code_arrived(const String &path) {
+	if (!active_) return;
+	std::vector<String> reload;
+	for (auto &kv : scenes_) {
+		if (!kv.second->root_node()) continue;
+		PackedStringArray deps = ResourceLoader::get_singleton()->get_dependencies(kv.first);
+		for (int64_t i = 0; i < deps.size(); i++) {
+			if (dependency_path(deps[i]) == path) {
+				reload.push_back(kv.first);
+				break;
+			}
+		}
+	}
+	for (const String &scene : reload) {
+		if (hooks_.reloading) hooks_.reloading(scene);
+		CrashLog::note(String("Reloading scene ") + scene, true);
+		EditorInterface::get_singleton()->reload_scene_from_path(scene);
+		refresh_requested_ = true;
 	}
 }
 

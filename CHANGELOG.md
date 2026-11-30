@@ -4,6 +4,28 @@ What changed in each YHDE release. The website's "What's new" page shows the
 same history (`server/admin-ui/src/site/pages/Changelog.tsx`), plus release
 notes published on the admin page.
 
+## v0.7.7 (2026-12-01)
+
+### Godot add-on
+
+- Compressed resources arrive without anyone accepting them. A `.res` saved
+  compressed (terrain, navigation and other baked data usually is) was held
+  as possible code until someone accepted it in the YHDE panel, so a
+  teammate's level opened without its data. They are now checked unpacked,
+  like every other resource: only one with a `@tool` script inside waits for
+  your OK.
+- Edits wait for the files the edited scene or resource uses. While a
+  teammate's `@tool` script waited for your OK, an edit to a scene that uses
+  it was applied anyway: the scene was opened without the script and saved
+  again, which dropped the node's script and every exported value. The same
+  went for a material whose shader had not arrived yet.
+- Accepting held code reloads the open scenes that use it, so their nodes
+  get their scripts and exported values back.
+- The native core is built for Linux and Windows on ARM64 too.
+- GitHub snapshots leave out Godot's `~` copies of native libraries. After the
+  repository's history was rewritten (squashed or cleared), the next
+  snapshot builds on the new history instead of merging the old one back in.
+
 ## v0.7.6 (2026-11-30)
 
 ### Godot add-on

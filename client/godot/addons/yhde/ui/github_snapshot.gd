@@ -406,7 +406,9 @@ static func _snapshot(job: Dictionary) -> Dictionary:
 
 		OS.set_environment("GIT_INDEX_FILE", index)
 		_git(dir, ["read-tree", "--empty"])
-		var added := _git(dir, ["add", "--all"])
+		# Godot's ~ copies of loaded native libraries (~libname.dll) are left out,
+		# as YHDE never shares them either.
+		var added := _git(dir, ["add", "--all", "--", ".", ":(glob,exclude)**/~*"])
 		var tree := _git(dir, ["write-tree"])
 		OS.unset_environment("GIT_INDEX_FILE")
 		DirAccess.remove_absolute(index)
@@ -421,6 +423,11 @@ static func _snapshot(job: Dictionary) -> Dictionary:
 				parents = [remote_tip]
 			elif _git(dir, ["merge-base", "--is-ancestor", remote_tip, local_tip])["code"] == 0:
 				parents = [local_tip]
+			elif _git(dir, ["merge-base", local_tip, remote_tip])["code"] != 0:
+				# No shared history: the repository's history was rewritten (squashed
+				# or cleared). The repository's wins; merging the old one back in would
+				# undo the rewrite. The files are all in the new tree either way.
+				parents = [remote_tip]
 			else:
 				parents = [local_tip, remote_tip]
 		elif not local_tip.is_empty():
