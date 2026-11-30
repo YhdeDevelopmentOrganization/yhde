@@ -2198,6 +2198,11 @@ void AssetSync::finish_batch() {
 	for (const auto &r : replaced) {
 		if (hooks_.replaced) hooks_.replaced(r.first, r.second);
 	}
+	std::vector<String> released;
+	released.swap(released_);
+	for (const String &path : released) {
+		if (hooks_.code_arrived) hooks_.code_arrived(path);
+	}
 	touched_.clear();
 	for (const std::string &h : used_incoming_) {
 		DirAccess::remove_absolute(incoming_path(h));
@@ -2257,6 +2262,53 @@ bool has_csharp_tool_attribute(const std::string &text) {
 	return false;
 }
 
+// Searches a stream for `marker` one chunk at a time; `window` carries the
+// tail of the previous chunk so a marker split between two is still found.
+bool find_in_chunk(std::string &window, const uint8_t *data, size_t size, const std::string &marker) {
+	window.append(reinterpret_cast<const char *>(data), size);
+	if (window.find(marker) != std::string::npos) return true;
+	if (window.size() > marker.size()) window.erase(0, window.size() - marker.size());
+	return false;
+}
+
+// A compressed binary resource ("RSCC", what the editor writes for a .res saved
+// with compression): mode, block size and total size, the compressed size of
+// every block, then the blocks, each compressed on its own. They are unpacked
+// one at a time and searched like plain bytes. Returns false for a file that
+// does not read back as one (it is held, as anything that cannot be checked).
+bool search_compressed_resource(const Ref<FileAccess> &f, const std::string &marker, bool &found) {
+	found = false;
+	f->seek(4);
+	const int64_t mode = f->get_32();
+	const int64_t block_size = f->get_32();
+	const int64_t total = f->get_32();
+	if (mode < FileAccess::COMPRESSION_FASTLZ || mode > FileAccess::COMPRESSION_BROTLI || block_size <= 0 ||
+			block_size > (64 << 20)) {
+		return false;
+	}
+	const int64_t count = total / block_size + 1;
+	if (count > (int64_t(f->get_length()) - 16) / 4 + 1) return false;
+	std::vector<int64_t> sizes(size_t(count), 0);
+	for (int64_t &size : sizes) {
+		size = f->get_32();
+		if (size > block_size * 2 + 4096) return false;
+	}
+	std::string window;
+	for (int64_t i = 0; i < count; i++) {
+		PackedByteArray packed = f->get_buffer(sizes[size_t(i)]);
+		if (packed.size() != sizes[size_t(i)]) return false;
+		const int64_t plain = i == count - 1 ? total % block_size : block_size;
+		if (plain == 0) continue;
+		PackedByteArray block = packed.decompress(plain, mode);
+		if (block.size() != plain) return false;
+		if (find_in_chunk(window, block.ptr(), size_t(block.size()), marker)) {
+			found = true;
+			return true;
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 bool AssetSync::may_run_in_editor(const String &path, const String &bytes_file) {
@@ -2283,21 +2335,23 @@ bool AssetSync::may_run_in_editor(const String &path, const String &bytes_file) 
 	bool rscc = head.size() == 4 && head[0] == 'R' && head[1] == 'S' && head[2] == 'C' && head[3] == 'C';
 	bool rsrc = head.size() == 4 && head[0] == 'R' && head[1] == 'S' && head[2] == 'R' && head[3] == 'C';
 	bool text_resource = head.size() == 4 && head[0] == '[' && head[1] == 'g' && head[2] == 'd' && head[3] == '_';
-	// Compressed binary resources hide the text below, so they cannot be checked: hold them.
-	if (rscc) return true;
-	if (!(gdscript || resource_ext || rsrc || text_resource)) return false;
-	f->seek(0);
 	// @tool scripts (also built into scenes and resources) run inside the editor.
 	const std::string marker = "@tool";
+	// A compressed binary resource is checked unpacked. Terrain, navigation
+	// and baked data are often saved like that and are rarely code; holding
+	// them all kept a level's data from teammates until someone accepted it.
+	if (rscc) {
+		bool found = false;
+		return !search_compressed_resource(f, marker, found) || found;
+	}
+	if (!(gdscript || resource_ext || rsrc || text_resource)) return false;
+	f->seek(0);
 	const int64_t chunk = 1 << 20;
-	const size_t overlap = 8;
 	std::string window;
 	while (!f->eof_reached()) {
 		PackedByteArray buf = f->get_buffer(chunk);
 		if (buf.is_empty()) break;
-		window.append(reinterpret_cast<const char *>(buf.ptr()), size_t(buf.size()));
-		if (window.find(marker) != std::string::npos) return true;
-		if (window.size() > overlap) window.erase(0, window.size() - overlap);
+		if (find_in_chunk(window, buf.ptr(), size_t(buf.size()), marker)) return true;
 	}
 	return false;
 }
@@ -2401,6 +2455,7 @@ void AssetSync::release_accepted_code() {
 		disk_[path] = w;
 		touched_.push_back(path);
 		if (is_document_path(path)) replaced_.emplace_back(path, h.seq);
+		released_.push_back(path);
 		applied_count_++;
 		it = held_code_.erase(it);
 		dirty_ = true;

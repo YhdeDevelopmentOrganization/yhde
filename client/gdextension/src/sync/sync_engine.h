@@ -78,6 +78,13 @@ public:
 	void set_assets_active(bool active) { assets_active_ = active; }
 	// A document's file was replaced by other bytes: reload it wherever it is open.
 	void on_file_replaced(const godot::String &path);
+	// A file that was held here (a teammate's @tool script, a resource) was
+	// written: open scenes that use it were opened without it, so their nodes
+	// lack its script and exported values. They are reloaded from their files.
+	void on_code_arrived(const godot::String &path);
+	// The file a ResourceLoader dependency entry names
+	// ("uid://…::Type::res://path", or an older "res://path::Type").
+	static godot::String dependency_path(const godot::String &entry);
 	bool allow_builtin_scripts() const { return allow_builtin_scripts_; }
 
 	void start();

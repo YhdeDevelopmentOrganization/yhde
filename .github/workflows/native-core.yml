@@ -1,6 +1,7 @@
 name: Build YHDE native core
 
-# Builds the editor-only GDExtension for every desktop platform. Download the
+# Builds the editor-only GDExtension for every desktop platform (x86_64 and
+# arm64 on Linux and Windows, universal on macOS). Download the
 # "yhde-native-*" artifacts into client/godot/addons/yhde/bin/.
 #
 # Runs only when the native code changes, once per change (a push to main or
@@ -29,9 +30,16 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-22.04
             configure: ""
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            configure: ""
           - name: windows-x86_64
             os: windows-latest
             configure: "-A x64"
+          # Cross-compiled on the x64 runner: Visual Studio's ARM64 platform.
+          - name: windows-arm64
+            os: windows-latest
+            configure: "-A ARM64"
           - name: macos-universal
             os: macos-15
             configure: "'-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64'"

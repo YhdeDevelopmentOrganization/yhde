@@ -20,6 +20,7 @@
 #include <godot_cpp/classes/node2d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/sub_viewport.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <random>
 #include <unordered_set>
 
@@ -45,7 +47,7 @@ const char *kDefaultUrl = "ws://127.0.0.1:5000/ws";
 const char *kDefaultProject = "ffffffff-0000-0000-0000-000000000001";
 const char *kDefaultBranch = "ffffffff-0000-0000-0000-000000000002";
 // Keep in step with addons/yhde/plugin.cfg and the server's ServerInfo.Version.
-const char *kAddonVersion = "0.7.6";
+const char *kAddonVersion = "0.7.7";
 constexpr size_t kMaxSocialBody = 64 * 1024;
 
 constexpr double kPresenceInterval = 1.0 / 15.0;
@@ -73,6 +75,11 @@ std::string to_std(const String &s) {
 
 String from_std(const std::string &s) {
 	return String::utf8(s.c_str(), int64_t(s.size()));
+}
+
+bool is_document_file(const String &path) {
+	String ext = path.get_extension().to_lower();
+	return ext == "tscn" || ext == "scn" || ext == "tres" || ext == "res";
 }
 
 // Access keys go into an HTTP header: printable ASCII, no spaces.
@@ -207,6 +214,7 @@ YhdeSession::YhdeSession() {
 		engine_.on_file_replaced(path);
 		cache_.note_applied(path, seq, true);
 	};
+	ah.code_arrived = [this](const String &path) { engine_.on_code_arrived(path); };
 	ah.activity = [this](const yhde::RemoteOp &op, const String &subject) {
 		if (activity_hook_) activity_hook_(op, subject);
 	};
@@ -1070,8 +1078,10 @@ void YhdeSession::process_committed(std::vector<proto::CommittedOp> &ops) {
 	// on their way (a big import), comparing every operation with every
 	// waiting file took seconds per frame.
 	std::unordered_set<std::string> blocked;
+	std::unordered_map<std::string, bool> uses_cache; // see uses_waiting below
 	auto block = [&](const String &path) {
-		if (!path.is_empty()) blocked.insert(to_std(yhde::AssetSync::key_of(path)));
+		if (path.is_empty()) return;
+		if (blocked.insert(to_std(yhde::AssetSync::key_of(path))).second) uses_cache.clear();
 	};
 	auto is_blocked = [&](const String &path) {
 		return blocked.count(to_std(yhde::AssetSync::key_of(path))) > 0;
@@ -1100,6 +1110,29 @@ void YhdeSession::process_committed(std::vector<proto::CommittedOp> &ops) {
 		}
 		return false;
 	};
+
+	// The edited file itself may use a waiting file: a level whose @tool node
+	// script is held, a material whose shader is still on its way. Loading it
+	// to apply the edit would lose what that file gives it (the node's script
+	// and every exported value, the shader's parameters) once it is saved
+	// again. Followed through instanced scenes and resources it uses.
+	std::function<bool(const String &, int)> uses_waiting_from = [&](const String &path, int depth) -> bool {
+		if (depth > 8 || !is_document_file(path) || !FileAccess::file_exists(path)) return false;
+		std::string k = to_std(path);
+		auto found = uses_cache.find(k);
+		if (found != uses_cache.end()) return found->second;
+		uses_cache[k] = false; // a cycle ends here
+		bool result = false;
+		PackedStringArray deps = ResourceLoader::get_singleton()->get_dependencies(path);
+		for (int64_t i = 0; i < deps.size() && !result; i++) {
+			String dep = yhde::SyncEngine::dependency_path(deps[i]);
+			if (dep.is_empty()) continue;
+			result = waits(dep) || uses_waiting_from(dep, depth + 1);
+		}
+		uses_cache[k] = result;
+		return result;
+	};
+	auto uses_waiting = [&](const String &doc) { return uses_waiting_from(doc, 0); };
 
 	std::vector<yhde::RemoteOp> batch;
 	bool catching_up = syncing_ || (!todo.empty() && todo.back().seq <= catchup_head_);
@@ -1158,7 +1191,7 @@ void YhdeSession::process_committed(std::vector<proto::CommittedOp> &ops) {
 			asset_.apply(r);
 			if (!r.own && r.type != "DeleteAsset" && !already) {
 				// Held as code just now: later edits that use it wait for it.
-				if (asset_.code_held(r.doc)) code.insert(to_std(yhde::AssetSync::key_of(r.doc)));
+				if (asset_.code_held(r.doc) && code.insert(to_std(yhde::AssetSync::key_of(r.doc))).second) uses_cache.clear();
 			}
 			if (r.own) queue_.take(r.client_op_ref, nullptr);
 			assets_unsettled = true;
@@ -1173,7 +1206,7 @@ void YhdeSession::process_committed(std::vector<proto::CommittedOp> &ops) {
 				text_.file_replaced(r.doc, r.seq);
 			}
 		} else {
-			if ((!blocked.empty() || !code.empty()) && (waits(r.doc) || refers(op.payload_json))) {
+			if ((!blocked.empty() || !code.empty()) && (waits(r.doc) || refers(op.payload_json) || uses_waiting(r.doc))) {
 				block(r.doc);
 				held_.push_back(std::move(op));
 				continue;
